@@ -21,6 +21,10 @@
 #include "tensorrt_llm/runtime/bufferManager.h"
 #include "tensorrt_llm/runtime/iTensor.h"
 
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
 namespace xgrammar
 {
 class GrammarMatcher;
@@ -30,6 +34,10 @@ class GrammarCompiler;
 namespace tensorrt_llm::batch_manager
 {
 class DecoderInputBuffers;
+
+// Forward declarations for trie-based constraint handling (unique names to avoid conflicts)
+struct GuidedTrieNode;
+class GuidedTrie;
 
 class GuidedDecoder
 {
@@ -48,6 +56,12 @@ private:
     std::vector<std::shared_ptr<xgrammar::GrammarMatcher>> mXGrammarMatchers;
     std::shared_ptr<xgrammar::GrammarCompiler> mXGrammarCompiler;
 
+    // Trie-based constraint handling
+    std::shared_ptr<GuidedTrie> mTrie;
+    std::vector<GuidedTrieNode*> mTrieCurrentNodes;  // Current node for each sequence slot
+    std::unordered_map<GuidedTrieNode const*, std::vector<BitmaskT>> mTrieBitmaskCache;
+    std::mutex mTrieCacheMutex;
+
     SizeType32 mMaxNumSequences;
     SizeType32 mVocabSizePadded;
     SizeType32 mBitmaskSize; // CeilDiv(vocabSizePadded, 32)
@@ -62,6 +76,11 @@ private:
 
     // BufferManager with a dedicated stream for async copy of buffers for guided decoding.
     runtime::BufferManager mCopyBufferManager;
+
+    // Helper methods for trie
+    void initTrieBuffers(runtime::BufferManager const& runtimeBufferManager);
+    std::vector<BitmaskT> const& getTrieBitmask(GuidedTrieNode const* node);
+    void createTrieBitmask(GuidedTrieNode const* node, std::vector<BitmaskT>& bitmask);
 };
 
 } // namespace tensorrt_llm::batch_manager
