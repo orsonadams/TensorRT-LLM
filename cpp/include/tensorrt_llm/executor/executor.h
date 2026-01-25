@@ -1398,12 +1398,15 @@ public:
         kXGRAMMAR = 0,
         /// @brief Enable guided decoding with LLGuidance backend.
         kLLGUIDANCE = 1,
+        /// @brief Enable guided decoding with Trie-based constraint backend.
+        kTRIE = 2,
     };
 
     explicit GuidedDecodingConfig(GuidedDecodingBackend backend,
         std::optional<std::vector<std::string>> encodedVocab = std::nullopt,
         std::optional<std::string> tokenizerStr = std::nullopt,
-        std::optional<std::vector<TokenIdType>> stopTokenIds = std::nullopt);
+        std::optional<std::vector<TokenIdType>> stopTokenIds = std::nullopt,
+        std::optional<std::string> triePath = std::nullopt);
 
     bool operator==(GuidedDecodingConfig const& other) const;
 
@@ -1418,6 +1421,9 @@ public:
 
     void setStopTokenIds(std::vector<TokenIdType> const& stopTokenIds);
     [[nodiscard]] std::optional<std::vector<TokenIdType>> getStopTokenIds() const;
+
+    void setTriePath(std::string const& triePath);
+    [[nodiscard]] std::optional<std::string> getTriePath() const;
 
     void validate() const;
 
@@ -1439,6 +1445,8 @@ private:
     std::optional<std::string> mTokenizerStr;
     /// @brief Stop token ids. If not provided, it can be automatically detected.
     std::optional<std::vector<TokenIdType>> mStopTokenIds;
+    /// @brief Path to binary trie file for TRIE backend.
+    std::optional<std::string> mTriePath;
 };
 
 class LogitsPostProcessorConfig

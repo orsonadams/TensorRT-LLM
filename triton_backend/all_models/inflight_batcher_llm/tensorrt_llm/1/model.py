@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from random import randint
 from threading import Lock, Thread
 from typing import Any, List
@@ -17,6 +18,10 @@ from torch.utils.dlpack import from_dlpack
 
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm.llmapi.tokenizer import _xgrammar_tokenizer_info
+
+lib_path = Path(__file__).parent / "lib"
+if str(lib_path) not in sys.path:
+    sys.path.insert(0, str(lib_path))
 
 METRIC_TOTAL_OUTPUT_TOKENS = "total_output_tokens"
 METRIC_TOTAL_INPUT_TOKENS = "total_input_tokens"
@@ -642,18 +647,21 @@ def convert_request(request,
         guided_decoding_params = get_guided_decoding_params_from_request(
             request, batch_size, batch_index)
 
-        requests.append(
-            trtllm.Request(
-                **inputs,
-                sampling_config=sampling_config,
-                output_config=output_config,
-                external_draft_tokens_config=external_draft_tokens_config,
-                prompt_tuning_config=prompt_tuning_config,
-                mrope_config=mrope_config,
-                lora_config=lora_config,
-                guided_decoding_params=guided_decoding_params,
-                lookahead_config=request_lookahead_config,
-                kv_cache_retention_config=kv_cache_retention_config))
+        request_kwargs = {
+            **inputs,
+            "sampling_config": sampling_config,
+            "output_config": output_config,
+            "external_draft_tokens_config": external_draft_tokens_config,
+            "prompt_tuning_config": prompt_tuning_config,
+            "mrope_config": mrope_config,
+            "lora_config": lora_config,
+            "guided_decoding_params": guided_decoding_params,
+            "lookahead_config": request_lookahead_config,
+            "kv_cache_retention_config": kv_cache_retention_config,
+        }
+        # Filter out None values - trtllm.Request doesn't accept NoneType for optional args
+        request_kwargs = {k: v for k, v in request_kwargs.items() if v is not None}
+        requests.append(trtllm.Request(**request_kwargs))
     return requests
 
 
@@ -1045,6 +1053,22 @@ class TritonPythonModel:
                                                 "guided_decoding_backend", str)
 
         tokenizer_dir = get_parameter(model_config, "tokenizer_dir", str)
+        
+        # Handle native TRIE backend (requires binary trie file)
+        if guided_decoding_backend == 'trie':
+            trie_binary_path = get_parameter(model_config, "trie_binary_path", str)
+            if not trie_binary_path:
+                raise ValueError(
+                    "Native TRIE guided decoding requires 'trie_binary_path' parameter."
+                )
+            pb_utils.Logger.log_info(
+                f"Guided decoding set with native TRIE backend, path: {trie_binary_path}"
+            )
+            return trtllm.GuidedDecodingConfig(
+                backend=trtllm.GuidedDecodingConfig.GuidedDecodingBackend.TRIE,
+                trie_path=trie_binary_path
+            )
+        
         if guided_decoding_backend not in ['xgrammar']:
             if tokenizer_dir:
                 pb_utils.Logger.log_warn(
@@ -1067,6 +1091,84 @@ class TritonPythonModel:
         return trtllm.GuidedDecodingConfig(
             backend=guided_decoding_backend,
             **_xgrammar_tokenizer_info(tokenizer))
+
+    def get_logits_post_processor_config(self, model_config):
+        """Returns LogitsPostProcessorConfig with trie mask processor."""
+        trie_path = get_parameter(model_config, "trie_path")
+        enable_trie_mask = get_parameter(model_config, "enable_trie_mask", bool)
+
+        if not enable_trie_mask and not trie_path:
+            return None
+
+        # Load all processor variants for benchmarking
+        try:
+            from trie_mask import TrieMaskLogitsPostProcessor, XGRTrieMaskProcessor, XGRBatchedProcessor
+            from trie_loader import load_trie
+
+            trie = load_trie(trie_path)
+            cached_processor = XGRTrieMaskProcessor(trie)
+            original_processor = TrieMaskLogitsPostProcessor(trie)
+            batched_processor = XGRBatchedProcessor(trie)
+
+            config = trtllm.LogitsPostProcessorConfig()
+            
+            cpp_processor = self._try_cpp_trie_processor(trie_path)
+            if cpp_processor is not None:
+                config.processor_map = {
+                    "trie_mask": cpp_processor,
+                    "trie_mask_cached": cached_processor,
+                    "trie_mask_python": original_processor,
+                }
+                pb_utils.Logger.log_info(
+                    f"Using C++ trie_mask + Python variants (cached, python, batched)"
+                )
+            else:
+                config.processor_map = {
+                    "trie_mask": original_processor,
+                    "trie_mask_cached": cached_processor,
+                    "trie_mask_python": original_processor,
+                }
+                pb_utils.Logger.log_info(
+                    f"Using Python trie mask processors (incl. batched)"
+                )
+            
+            # Register batched processor - invoked with name "batched"
+            config.processor_batched = batched_processor
+            
+            return config
+        except Exception as e:
+            pb_utils.Logger.log_warn(
+                f"Failed to initialize trie mask processor: {e}"
+            )
+            return None
+
+    def _try_cpp_trie_processor(self, trie_path):
+        """Try to load C++ trie processor. Returns None if unavailable."""
+        if not trie_path:
+            return None
+
+        try:
+            import trie_mask_cpp
+
+            # Check for binary format first, convert if needed
+            import os
+            binary_path = trie_path
+            if trie_path.endswith('.pkl'):
+                binary_path = trie_path.replace('.pkl', '.bin')
+                if not os.path.exists(binary_path):
+                    pb_utils.Logger.log_info(
+                        f"Binary trie not found, using pickle (convert with convert_trie_to_binary.py)"
+                    )
+                    return None
+
+            return trie_mask_cpp.TrieMaskProcessor(binary_path)
+
+        except ImportError:
+            pb_utils.Logger.log_info("C++ trie_mask_cpp not available, using Python")
+            return None
+        except Exception as e:
+            pb_utils.Logger.log_warn(f"C++ trie processor failed: {e}")
+            return None
 
     def get_executor_config(self, model_config):
         kwargs = {
@@ -1100,7 +1202,9 @@ class TritonPythonModel:
             "extended_runtime_perf_knob_config":
             self.get_extended_runtime_perf_knob_config(model_config),
             "guided_decoding_config":
-            self.get_guided_decoding_config(model_config)
+            self.get_guided_decoding_config(model_config),
+            "logits_post_processor_config":
+            self.get_logits_post_processor_config(model_config),
         }
         kwargs = {k: v for k, v in kwargs.items() if v is not None}
         return trtllm.ExecutorConfig(**kwargs)
@@ -1415,6 +1519,16 @@ class TritonPythonModel:
                     converted_reqs = convert_request(
                         request, self.exclude_input_from_output, self.decoupled,
                         self.executor_lookahead_config)
+                    
+                    # Set logits_post_processor_name per NVIDIA docs pattern
+                    logits_post_processor_name = get_input_tensor_by_name(request, 'logits_post_processor_name')
+                    if logits_post_processor_name is not None:
+                        lpp_name = logits_post_processor_name.item()
+                        if isinstance(lpp_name, bytes):
+                            lpp_name = lpp_name.decode('utf-8')
+                        for converted_req in converted_reqs:
+                            converted_req.logits_post_processor_name = lpp_name
+                        
                 except Exception as e:
                     response_sender.send(
                         pb_utils.InferenceResponse(error=pb_utils.TritonError(

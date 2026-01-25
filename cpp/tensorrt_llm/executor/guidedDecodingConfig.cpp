@@ -25,18 +25,19 @@ namespace tensorrt_llm::executor
 
 GuidedDecodingConfig::GuidedDecodingConfig(GuidedDecodingConfig::GuidedDecodingBackend backend,
     std::optional<std::vector<std::string>> encodedVocab, std::optional<std::string> tokenizerStr,
-    std::optional<std::vector<TokenIdType>> stopTokenIds)
+    std::optional<std::vector<TokenIdType>> stopTokenIds, std::optional<std::string> triePath)
     : mBackend(backend)
     , mEncodedVocab(std::move(encodedVocab))
     , mTokenizerStr(std::move(tokenizerStr))
     , mStopTokenIds(std::move(stopTokenIds))
+    , mTriePath(std::move(triePath))
 {
 }
 
 bool GuidedDecodingConfig::operator==(GuidedDecodingConfig const& other) const
 {
     return mBackend == other.mBackend && mEncodedVocab == other.mEncodedVocab && mTokenizerStr == other.mTokenizerStr
-        && mStopTokenIds == other.mStopTokenIds;
+        && mStopTokenIds == other.mStopTokenIds && mTriePath == other.mTriePath;
 }
 
 void GuidedDecodingConfig::setBackend(GuidedDecodingConfig::GuidedDecodingBackend const& backend)
@@ -79,6 +80,16 @@ std::optional<std::vector<TokenIdType>> GuidedDecodingConfig::getStopTokenIds() 
     return mStopTokenIds;
 }
 
+void GuidedDecodingConfig::setTriePath(std::string const& triePath)
+{
+    mTriePath = triePath;
+}
+
+std::optional<std::string> GuidedDecodingConfig::getTriePath() const
+{
+    return mTriePath;
+}
+
 void GuidedDecodingConfig::validate() const
 {
     if (mBackend == GuidedDecodingBackend::kXGRAMMAR)
@@ -90,6 +101,10 @@ void GuidedDecodingConfig::validate() const
                 "Guided decoding is enabled with xgrammar, but StopTokenIds is not set. The mismatch of stop token ids "
                 "between requests and xgrammar may cause xgrammar execution error.");
         }
+    }
+    else if (mBackend == GuidedDecodingBackend::kTRIE)
+    {
+        TLLM_CHECK_WITH_INFO(mTriePath, "Guided decoding is enabled with trie, but TriePath is not set");
     }
 }
 

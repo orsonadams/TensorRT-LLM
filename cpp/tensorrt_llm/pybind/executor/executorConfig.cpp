@@ -383,28 +383,30 @@ void initConfigBindings(pybind11::module_& m)
 
     py::enum_<tle::GuidedDecodingConfig::GuidedDecodingBackend>(pyGuidedDecodingConfig, "GuidedDecodingBackend")
         .value("XGRAMMAR", tle::GuidedDecodingConfig::GuidedDecodingBackend::kXGRAMMAR)
-        .value("LLGUIDANCE", tle::GuidedDecodingConfig::GuidedDecodingBackend::kLLGUIDANCE);
+        .value("LLGUIDANCE", tle::GuidedDecodingConfig::GuidedDecodingBackend::kLLGUIDANCE)
+        .value("TRIE", tle::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE);
 
     auto guidedDecodingConfigGetstate = [](tle::GuidedDecodingConfig const& self) {
         return py::make_tuple(
-            self.getBackend(), self.getEncodedVocab(), self.getTokenizerStr(), self.getStopTokenIds());
+            self.getBackend(), self.getEncodedVocab(), self.getTokenizerStr(), self.getStopTokenIds(), self.getTriePath());
     };
     auto guidedDecodingConfigSetstate = [](py::tuple state)
     {
-        if (state.size() != 4)
+        if (state.size() != 5)
         {
             throw std::runtime_error("Invalid GuidedDecodingConfig state!");
         }
         return tle::GuidedDecodingConfig(state[0].cast<tle::GuidedDecodingConfig::GuidedDecodingBackend>(),
             state[1].cast<std::optional<std::vector<std::string>>>(), state[2].cast<std::optional<std::string>>(),
-            state[3].cast<std::optional<std::vector<tle::TokenIdType>>>());
+            state[3].cast<std::optional<std::vector<tle::TokenIdType>>>(),
+            state[4].cast<std::optional<std::string>>());
     };
 
     pyGuidedDecodingConfig
         .def(py::init<tle::GuidedDecodingConfig::GuidedDecodingBackend, std::optional<std::vector<std::string>>,
-                 std::optional<std::string>, std::optional<std::vector<tle::TokenIdType>>>(),
+                 std::optional<std::string>, std::optional<std::vector<tle::TokenIdType>>, std::optional<std::string>>(),
             py::arg("backend"), py::arg("encoded_vocab") = py::none(), py::arg("tokenizer_str") = py::none(),
-            py::arg("stop_token_ids") = py::none())
+            py::arg("stop_token_ids") = py::none(), py::arg("trie_path") = py::none())
         .def_property("backend", &tle::GuidedDecodingConfig::getBackend, &tle::GuidedDecodingConfig::setBackend)
         .def_property(
             "encoded_vocab", &tle::GuidedDecodingConfig::getEncodedVocab, &tle::GuidedDecodingConfig::setEncodedVocab)
@@ -412,6 +414,8 @@ void initConfigBindings(pybind11::module_& m)
             "tokenizer_str", &tle::GuidedDecodingConfig::getTokenizerStr, &tle::GuidedDecodingConfig::setTokenizerStr)
         .def_property(
             "stop_token_ids", &tle::GuidedDecodingConfig::getStopTokenIds, &tle::GuidedDecodingConfig::setStopTokenIds)
+        .def_property(
+            "trie_path", &tle::GuidedDecodingConfig::getTriePath, &tle::GuidedDecodingConfig::setTriePath)
         .def(py::pickle(guidedDecodingConfigGetstate, guidedDecodingConfigSetstate));
 
     auto cacheTransceiverConfigGetstate = [](tle::CacheTransceiverConfig const& self)

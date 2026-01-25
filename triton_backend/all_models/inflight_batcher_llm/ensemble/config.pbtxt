@@ -266,6 +266,12 @@ input [
     dims: [ 1 ]
     optional: true
     allow_ragged_batch: true
+  },
+  {
+    name: "logits_post_processor_name"
+    data_type: TYPE_STRING
+    dims: [ 1 ]
+    optional: true
   }
 ]
 output [
@@ -610,6 +616,10 @@ ensemble_scheduling {
       input_map {
         key: "guided_decoding_guide",
         value: "guided_decoding_guide"
+      },
+      input_map {
+        key: "logits_post_processor_name",
+        value: "logits_post_processor_name"
       }
       output_map {
         key: "output_ids"

@@ -492,6 +492,12 @@ input [
     dims: [ 1 ]
     optional: true
     allow_ragged_batch: true
+  },
+  {
+    name: "logits_post_processor_name"
+    data_type: TYPE_STRING
+    dims: [ 1 ]
+    optional: true
   }
 ]
 output [
@@ -883,5 +889,17 @@ parameters: {
   key: "xgrammar_tokenizer_info_path"
   value: {
     string_value: "${xgrammar_tokenizer_info_path}"
+  }
+}
+parameters: {
+  key: "enable_trie_mask"
+  value: {
+    string_value: "${enable_trie_mask}"
+  }
+}
+parameters: {
+  key: "trie_path"
+  value: {
+    string_value: "${trie_path}"
   }
 }
