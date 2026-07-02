@@ -1,4 +1,4 @@
-// Copyright 2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Copyright 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions
@@ -408,6 +408,21 @@ std::optional<executor::GuidedDecodingConfig> ModelInstanceState::getGuidedDecod
         TLLM_LOG_INFO(
             "Guided decoding C++ workflow does not use tokenizer_dir, this parameter will "
             "be ignored.");
+    }
+
+    // Native TRIE backend: constrained decoding from a binary trie file. Unlike xgrammar it needs
+    // only the trie path (no tokenizer info / encoded vocab), so handle it before the xgrammar path.
+    if (guidedDecodingBackendStr == "trie")
+    {
+        std::string triePath = model_state_->GetParameter<std::string>("trie_path");
+        TLLM_CHECK_WITH_INFO(!triePath.empty() && triePath != "${trie_path}",
+            "Native TRIE guided decoding requires a valid 'trie_path' parameter.");
+        TLLM_CHECK_WITH_INFO(
+            std::filesystem::exists(triePath), "Trie binary path at %s does not exist.", triePath.c_str());
+        executor::GuidedDecodingConfig trieConfig(executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE);
+        trieConfig.setTriePath(triePath);
+        TLLM_LOG_INFO("Guided decoding set with native TRIE backend, trie_path: %s", triePath.c_str());
+        return trieConfig;
     }
 
     if (guidedDecodingBackendStr.empty() || guidedDecodingBackendStr == "${guided_decoding_backend}"
