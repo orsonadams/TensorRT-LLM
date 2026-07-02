@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 #include <xgrammar/xgrammar.h>
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 
@@ -32,91 +33,119 @@ using namespace tensorrt_llm::runtime;
 namespace tensorrt_llm::batch_manager
 {
 
-// Trie node structure for constrained decoding - unique names to avoid conflicts with constraintManager.cpp
-struct GuidedTrieNode
-{
-    std::unordered_map<int32_t, std::shared_ptr<GuidedTrieNode>> children;
-    bool isEnd{false};
-};
-
-// Trie class for loading and traversing the trie - local to this file
+// Flat CSR trie for constrained decoding. Nodes are int32 indices (root = 0); children are
+// stored in contiguous, per-node token-sorted ranges (binary-searchable) instead of a
+// per-node unordered_map<int32,shared_ptr>. This drops per-node/per-edge heap + hashmap
+// overhead by ~30x (e.g. ~20GB -> ~1GB for the gen_search 73M-SID trie). Terminal nodes carry
+// isEnd; the masker allows the trie's EOS token at terminal nodes so no explicit EOS leaves are
+// needed (halving the node count vs. materializing "...,EOS" paths).
 class GuidedTrie
 {
 public:
     explicit GuidedTrie(SizeType32 vocabSize)
-        : mRoot(std::make_shared<GuidedTrieNode>())
-        , mVocabSize(vocabSize)
+        : mVocabSize(vocabSize)
     {
     }
 
     void loadFromBinary(std::string const& path)
     {
-        TLLM_LOG_INFO("GuidedDecoder::GuidedTrie loading from: %s", path.c_str());
-        
         std::ifstream file(path, std::ios::binary);
-        if (!file.is_open())
-        {
-            TLLM_THROW("Failed to open trie file: %s", path.c_str());
-        }
+        TLLM_CHECK_WITH_INFO(file.is_open(), "Failed to open trie file: %s", path.c_str());
 
         uint32_t magic;
         file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-        TLLM_LOG_INFO("Read magic: 0x%08X (expected 0x54524945)", magic);
-        if (magic != 0x54524945) // 'TRIE'
-        {
-            TLLM_THROW("Invalid trie file format: magic=0x%08X", magic);
-        }
+        TLLM_CHECK_WITH_INFO(magic == 0x54524945u, "Invalid trie file format: magic=0x%08X", magic); // 'TRIE'
 
         uint32_t numNodes;
         file.read(reinterpret_cast<char*>(&numNodes), sizeof(numNodes));
-        TLLM_LOG_INFO("Read numNodes: %u", numNodes);
-        
-        if (numNodes > 50000000) // Sanity check: max 50M nodes
-        {
-            TLLM_THROW("Trie node count too large: %u (likely corrupt file)", numNodes);
-        }
 
-        std::vector<std::shared_ptr<GuidedTrieNode>> nodes(numNodes);
+        // New in the CSR format: EOS token id follows numNodes in the header.
+        int32_t eosTokenId;
+        file.read(reinterpret_cast<char*>(&eosTokenId), sizeof(eosTokenId));
+        mEosTokenId = eosTokenId;
+
+        mNumNodes = static_cast<int32_t>(numNodes);
+        mChildOffsets.assign(static_cast<size_t>(numNodes) + 1, 0);
+        mIsEnd.assign(numNodes, 0);
+
+        uint32_t cursor = 0;
         for (uint32_t i = 0; i < numNodes; ++i)
         {
-            nodes[i] = std::make_shared<GuidedTrieNode>();
-        }
-        TLLM_LOG_INFO("Allocated %u GuidedTrieNode objects", numNodes);
+            mChildOffsets[i] = cursor;
 
-        size_t totalChildren = 0;
-        for (uint32_t i = 0; i < numNodes; ++i)
-        {
             uint32_t numChildren;
             file.read(reinterpret_cast<char*>(&numChildren), sizeof(numChildren));
-
             uint8_t isEnd;
             file.read(reinterpret_cast<char*>(&isEnd), sizeof(isEnd));
-            nodes[i]->isEnd = (isEnd != 0);
+            mIsEnd[i] = isEnd;
 
+            uint32_t const startEdge = cursor;
             for (uint32_t j = 0; j < numChildren; ++j)
             {
                 uint32_t tokenId, childIdx;
                 file.read(reinterpret_cast<char*>(&tokenId), sizeof(tokenId));
                 file.read(reinterpret_cast<char*>(&childIdx), sizeof(childIdx));
-                
-                if (childIdx >= numNodes)
-                {
-                    TLLM_THROW("Invalid child index at node %u: childIdx=%u >= numNodes=%u", 
-                        i, childIdx, numNodes);
-                }
-                nodes[i]->children[static_cast<int32_t>(tokenId)] = nodes[childIdx];
-                ++totalChildren;
+                TLLM_CHECK_WITH_INFO(
+                    childIdx < numNodes, "Invalid child index at node %u: childIdx=%u >= %u", i, childIdx, numNodes);
+                mChildTokens.push_back(static_cast<int32_t>(tokenId));
+                mChildNodes.push_back(static_cast<int32_t>(childIdx));
+                ++cursor;
             }
+            sortChildren(startEdge, cursor); // keep each node's children token-sorted for findChild
         }
-
-        mRoot = nodes[0];
-        TLLM_LOG_INFO("GuidedDecoder loaded trie: %u nodes, %zu children from %s", 
-            numNodes, totalChildren, path.c_str());
+        mChildOffsets[numNodes] = cursor;
+        TLLM_LOG_INFO("GuidedDecoder loaded CSR trie: %u nodes, %u edges, eos=%d from %s", numNodes, cursor,
+            mEosTokenId, path.c_str());
     }
 
-    GuidedTrieNode* getRoot()
+    int32_t getRoot() const
     {
-        return mRoot.get();
+        return mNumNodes > 0 ? 0 : -1;
+    }
+
+    int32_t numNodes() const
+    {
+        return mNumNodes;
+    }
+
+    int32_t eosTokenId() const
+    {
+        return mEosTokenId;
+    }
+
+    bool isEnd(int32_t node) const
+    {
+        return mIsEnd[node] != 0;
+    }
+
+    // Child node index for the given token at node, or -1 if not present.
+    int32_t findChild(int32_t node, int32_t token) const
+    {
+        uint32_t const b = mChildOffsets[node];
+        uint32_t const e = mChildOffsets[node + 1];
+        auto const first = mChildTokens.begin() + b;
+        auto const last = mChildTokens.begin() + e;
+        auto const it = std::lower_bound(first, last, token);
+        if (it != last && *it == token)
+        {
+            return mChildNodes[b + static_cast<uint32_t>(it - first)];
+        }
+        return -1;
+    }
+
+    uint32_t childBegin(int32_t node) const
+    {
+        return mChildOffsets[node];
+    }
+
+    uint32_t childEnd(int32_t node) const
+    {
+        return mChildOffsets[node + 1];
+    }
+
+    int32_t childToken(uint32_t edge) const
+    {
+        return mChildTokens[edge];
     }
 
     SizeType32 getVocabSize() const
@@ -125,8 +154,38 @@ public:
     }
 
 private:
-    std::shared_ptr<GuidedTrieNode> mRoot;
+    // Sort the child edges [begin, end) of a single node by token id (paired token/node arrays).
+    void sortChildren(uint32_t begin, uint32_t end)
+    {
+        uint32_t const cnt = end - begin;
+        if (cnt <= 1)
+        {
+            return;
+        }
+        std::vector<uint32_t> order(cnt);
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            order[i] = i;
+        }
+        std::sort(order.begin(), order.end(),
+            [&](uint32_t a, uint32_t b) { return mChildTokens[begin + a] < mChildTokens[begin + b]; });
+        std::vector<int32_t> tokens(cnt), nodes(cnt);
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            tokens[i] = mChildTokens[begin + order[i]];
+            nodes[i] = mChildNodes[begin + order[i]];
+        }
+        std::copy(tokens.begin(), tokens.end(), mChildTokens.begin() + begin);
+        std::copy(nodes.begin(), nodes.end(), mChildNodes.begin() + begin);
+    }
+
     SizeType32 mVocabSize;
+    int32_t mNumNodes{0};
+    int32_t mEosTokenId{-1};
+    std::vector<uint32_t> mChildOffsets; // size numNodes + 1
+    std::vector<int32_t> mChildTokens;   // size numEdges, token-sorted within each node
+    std::vector<int32_t> mChildNodes;    // size numEdges, aligned with mChildTokens
+    std::vector<uint8_t> mIsEnd;         // size numNodes
 };
 
 GuidedDecoder::GuidedDecoder(executor::GuidedDecodingConfig const& guidedDecodingConfig, SizeType32 maxNumSequences,
@@ -173,11 +232,11 @@ GuidedDecoder::GuidedDecoder(executor::GuidedDecodingConfig const& guidedDecodin
         mTrie = std::make_shared<GuidedTrie>(mVocabSizePadded);
         mTrie->loadFromBinary(triePath.value());
         
-        TLLM_CHECK_WITH_INFO(mTrie->getRoot() != nullptr, "Trie root is null after loading");
-        TLLM_LOG_INFO("Trie loaded successfully, vocab size: %d, bitmask size: %d", 
+        TLLM_CHECK_WITH_INFO(mTrie->numNodes() > 0, "Trie is empty after loading");
+        TLLM_LOG_INFO("Trie loaded successfully, vocab size: %d, bitmask size: %d",
             mVocabSizePadded, mBitmaskSize);
 
-        mTrieCurrentNodes.resize(mMaxNumSequences, nullptr);
+        mTrieCurrentNodes.resize(mMaxNumSequences, -1);
         
         // Pre-populate root bitmask cache
         auto const& rootBitmask = getTrieBitmask(mTrie->getRoot());
@@ -204,17 +263,17 @@ void GuidedDecoder::initTrieBuffers(BufferManager const& runtimeBufferManager)
     mLogitsPtrVecHost = BufferManager::pinned(ITensor::makeShape({mMaxNumSequences}), logitsPtrDtype);
 }
 
-std::vector<GuidedDecoder::BitmaskT> const& GuidedDecoder::getTrieBitmask(GuidedTrieNode const* node)
+std::vector<GuidedDecoder::BitmaskT> const& GuidedDecoder::getTrieBitmask(int32_t node)
 {
     std::lock_guard<std::mutex> lock(mTrieCacheMutex);
 
-    // Handle null node - return empty bitmask (all tokens blocked)
-    if (node == nullptr)
+    // Handle invalid node - return empty bitmask (all tokens blocked)
+    if (node < 0)
     {
         static std::vector<BitmaskT> emptyBitmask;
         if (emptyBitmask.size() != static_cast<size_t>(mBitmaskSize))
         {
-            emptyBitmask.resize(mBitmaskSize, 0);
+            emptyBitmask.assign(mBitmaskSize, 0);
         }
         return emptyBitmask;
     }
@@ -232,21 +291,32 @@ std::vector<GuidedDecoder::BitmaskT> const& GuidedDecoder::getTrieBitmask(Guided
     return insertIt->second;
 }
 
-void GuidedDecoder::createTrieBitmask(GuidedTrieNode const* node, std::vector<BitmaskT>& bitmask)
+void GuidedDecoder::createTrieBitmask(int32_t node, std::vector<BitmaskT>& bitmask)
 {
-    TLLM_CHECK_WITH_INFO(node != nullptr, "Cannot create bitmask from null node");
-    
-    for (auto const& [tokenId, child] : node->children)
+    TLLM_CHECK_WITH_INFO(node >= 0, "Cannot create bitmask from invalid node");
+
+    auto const setBit = [&](int32_t tokenId)
     {
         if (tokenId >= 0 && tokenId < mVocabSizePadded)
         {
-            SizeType32 wordIdx = tokenId / 32;
-            SizeType32 bitIdx = tokenId % 32;
+            SizeType32 const wordIdx = tokenId / 32;
+            SizeType32 const bitIdx = tokenId % 32;
             if (wordIdx < static_cast<SizeType32>(bitmask.size()))
             {
                 bitmask[wordIdx] |= (1U << bitIdx);
             }
         }
+    };
+
+    for (uint32_t edge = mTrie->childBegin(node); edge < mTrie->childEnd(node); ++edge)
+    {
+        setBit(mTrie->childToken(edge));
+    }
+    // Terminal node: allow the trie's EOS token so a completed valid sequence can end
+    // (avoids materializing explicit "...,EOS" leaf nodes).
+    if (mTrie->isEnd(node) && mTrie->eosTokenId() >= 0)
+    {
+        setBit(mTrie->eosTokenId());
     }
 }
 
@@ -329,7 +399,7 @@ void GuidedDecoder::build(ScheduledRequests const& scheduledRequests)
     else if (mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE)
     {
         // Handle TRIE-based constrained decoding
-        TLLM_LOG_INFO("GuidedDecoder::build TRIE - context=%zu, generation=%zu requests",
+        TLLM_LOG_DEBUG("GuidedDecoder::build TRIE - context=%zu, generation=%zu requests",
             scheduledRequests.contextRequests.size(), scheduledRequests.generationRequests.size());
         for (auto const& requests : {scheduledRequests.contextRequests, scheduledRequests.generationRequests})
         {
@@ -345,79 +415,31 @@ void GuidedDecoder::build(ScheduledRequests const& scheduledRequests)
                 }
                 else if (llmReq->isGenerationInProgressState())
                 {
-                    // Advance trie based on last generated token
-                    auto lastToken = llmReq->getLastTokens(0);
-                    GuidedTrieNode* currentNode = mTrieCurrentNodes[seqSlot];
-                    TLLM_LOG_INFO("DEBUG: Generation step - lastToken=%d, currentNode=%p", 
-                        lastToken, (void*)currentNode);
-                    if (currentNode == nullptr)
+                    // Advance trie by the last generated token; reset to root if it left the trie.
+                    auto const lastToken = static_cast<int32_t>(llmReq->getLastTokens(0));
+                    int32_t currentNode = mTrieCurrentNodes[seqSlot];
+                    if (currentNode < 0)
                     {
-                        TLLM_LOG_INFO("DEBUG: currentNode is null, resetting to root");
                         currentNode = mTrie->getRoot();
                     }
-
-                    auto it = currentNode->children.find(lastToken);
-                    if (it != currentNode->children.end())
-                    {
-                        mTrieCurrentNodes[seqSlot] = it->second.get();
-                        TLLM_LOG_INFO("DEBUG: Found child for token %d, new node=%p, numChildren=%zu", 
-                            lastToken, (void*)mTrieCurrentNodes[seqSlot], 
-                            mTrieCurrentNodes[seqSlot]->children.size());
-                    }
-                    else
-                    {
-                        TLLM_LOG_INFO("DEBUG: Token %d not found in %zu children, resetting to root",
-                            lastToken, currentNode->children.size());
-                        // Token not in trie, reset to root
-                        mTrieCurrentNodes[seqSlot] = mTrie->getRoot();
-                    }
+                    int32_t const child = mTrie->findChild(currentNode, lastToken);
+                    mTrieCurrentNodes[seqSlot] = (child >= 0) ? child : mTrie->getRoot();
                 }
                 else
                 {
                     continue;
                 }
 
-                // Get cached bitmask for current node
-                GuidedTrieNode const* currentNode = mTrieCurrentNodes[seqSlot];
-                if (currentNode == nullptr)
+                int32_t currentNode = mTrieCurrentNodes[seqSlot];
+                if (currentNode < 0)
                 {
                     currentNode = mTrie->getRoot();
                 }
-
                 auto const& bitmask = getTrieBitmask(currentNode);
-                
-                // Debug: count set bits in bitmask and print child token IDs
-                size_t setBits = 0;
-                for (auto word : bitmask) {
-                    setBits += __builtin_popcount(word);
-                }
-                
-                // Print first few child token IDs
-                std::string childTokens;
-                int count = 0;
-                for (auto const& [tokenId, child] : currentNode->children) {
-                    if (count < 5) {
-                        childTokens += std::to_string(tokenId) + " ";
-                        count++;
-                    }
-                }
-                TLLM_LOG_INFO("DEBUG: node=%p, numChildren=%zu, childTokens=[%s], allowedTokens=%zu", 
-                    (void*)currentNode, currentNode->children.size(), childTokens.c_str(), setBits);
-                
-                // If single child, print which word has the bit set
-                if (currentNode->children.size() == 1) {
-                    auto tokenId = currentNode->children.begin()->first;
-                    SizeType32 wordIdx = tokenId / 32;
-                    SizeType32 bitIdx = tokenId % 32;
-                    TLLM_LOG_INFO("DEBUG: Single child token=%d at bitmask[%d] bit %d, value=0x%08X",
-                        tokenId, wordIdx, bitIdx, bitmask[wordIdx]);
-                }
 
-                // Copy bitmask to host buffer
+                // Copy bitmask to host buffer, then async copy to device
                 auto const logitsBitmaskHost = ITensor::at(mLogitsBitmaskHost, {seqSlot});
                 std::memcpy(logitsBitmaskHost->data(), bitmask.data(), bitmask.size() * sizeof(BitmaskT));
-
-                // Async copy to device
                 auto const logitsBitmask = ITensor::at(mLogitsBitmask, {seqSlot});
                 mCopyBufferManager.copy(*logitsBitmaskHost, *logitsBitmask);
             }
@@ -470,7 +492,7 @@ void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, Buff
 
             if (batchIdx > 0)
         {
-            TLLM_LOG_INFO("GuidedDecoder::execute applying TRIE mask to %d batches, vocabSize=%d, bitmaskSize=%d", 
+            TLLM_LOG_DEBUG("GuidedDecoder::execute applying TRIE mask to %d batches, vocabSize=%d, bitmaskSize=%d",
                 batchIdx, mVocabSizePadded, mBitmaskSize);
             runtimeBufferManager.copy(
                 *ITensor::slice(mLogitsPtrVecHost, 0, batchIdx), *ITensor::slice(mLogitsPtrVec, 0, batchIdx));
@@ -479,14 +501,14 @@ void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, Buff
             runtimeBufferManager.getStream().synchronize();
 
             auto logitsBitmaskPtrVec = bufferCast<BitmaskT const*>(*mLogitsBitmaskPtrVec);
-            TLLM_LOG_INFO("GuidedDecoder::execute logitsDtype=%d (FLOAT=0, HALF=1)", static_cast<int>(mLogitsDtype));
+            TLLM_LOG_DEBUG("GuidedDecoder::execute logitsDtype=%d (FLOAT=0, HALF=1)", static_cast<int>(mLogitsDtype));
             if (mLogitsDtype == nvinfer1::DataType::kFLOAT)
             {
                 auto logitsPtrVec = bufferCast<float*>(*mLogitsPtrVec);
                 tensorrt_llm::kernels::invokeLogitsBitmask<float>(
                     logitsPtrVec, logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
                 stream.synchronize();
-                TLLM_LOG_INFO("GuidedDecoder::execute kernel completed (float)");
+                TLLM_LOG_DEBUG("GuidedDecoder::execute kernel completed (float)");
             }
             else if (mLogitsDtype == nvinfer1::DataType::kHALF)
             {
@@ -494,7 +516,7 @@ void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, Buff
                 tensorrt_llm::kernels::invokeLogitsBitmask<half>(
                     logitsPtrVec, logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
                 stream.synchronize();
-                TLLM_LOG_INFO("GuidedDecoder::execute kernel completed (half)");
+                TLLM_LOG_DEBUG("GuidedDecoder::execute kernel completed (half)");
             }
             else
             {

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -35,8 +35,7 @@ namespace tensorrt_llm::batch_manager
 {
 class DecoderInputBuffers;
 
-// Forward declarations for trie-based constraint handling (unique names to avoid conflicts)
-struct GuidedTrieNode;
+// Forward declaration for trie-based constraint handling (flat CSR representation)
 class GuidedTrie;
 
 class GuidedDecoder
@@ -56,10 +55,10 @@ private:
     std::vector<std::shared_ptr<xgrammar::GrammarMatcher>> mXGrammarMatchers;
     std::shared_ptr<xgrammar::GrammarCompiler> mXGrammarCompiler;
 
-    // Trie-based constraint handling
+    // Trie-based constraint handling (flat CSR trie; nodes are int32 indices, root = 0)
     std::shared_ptr<GuidedTrie> mTrie;
-    std::vector<GuidedTrieNode*> mTrieCurrentNodes;  // Current node for each sequence slot
-    std::unordered_map<GuidedTrieNode const*, std::vector<BitmaskT>> mTrieBitmaskCache;
+    std::vector<int32_t> mTrieCurrentNodes;  // Current node index for each sequence slot (-1 = unset)
+    std::unordered_map<int32_t, std::vector<BitmaskT>> mTrieBitmaskCache;
     std::mutex mTrieCacheMutex;
 
     SizeType32 mMaxNumSequences;
@@ -79,8 +78,8 @@ private:
 
     // Helper methods for trie
     void initTrieBuffers(runtime::BufferManager const& runtimeBufferManager);
-    std::vector<BitmaskT> const& getTrieBitmask(GuidedTrieNode const* node);
-    void createTrieBitmask(GuidedTrieNode const* node, std::vector<BitmaskT>& bitmask);
+    std::vector<BitmaskT> const& getTrieBitmask(int32_t node);
+    void createTrieBitmask(int32_t node, std::vector<BitmaskT>& bitmask);
 };
 
 } // namespace tensorrt_llm::batch_manager

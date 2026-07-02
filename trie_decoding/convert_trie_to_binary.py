@@ -46,18 +46,24 @@ def collect_nodes_bfs(root):
     return nodes, node_to_idx
 
 
-def save_trie_binary(trie, path: str):
-    """Save trie in C++ compatible binary format (flat indexed structure)."""
+def save_trie_binary(trie, path: str, eos_token_id: int = -1):
+    """Save trie in C++ compatible binary format (flat indexed structure).
+
+    Header: MAGIC(u32), numNodes(u32), eosTokenId(i32). The C++ CSR loader allows
+    eos_token_id at terminal (is_terminal) nodes, so sequences should NOT append EOS
+    themselves — insert the raw code sequence and let the leaf's is_terminal carry it.
+    """
     MAGIC = 0x54524945  # "TRIE"
-    
+
     nodes, node_to_idx = collect_nodes_bfs(trie.root)
     num_nodes = len(nodes)
-    
+
     with open(path, 'wb') as f:
         # Header
         f.write(struct.pack('I', MAGIC))
         f.write(struct.pack('I', num_nodes))
-        
+        f.write(struct.pack('i', eos_token_id))
+
         # Write each node
         for node in nodes:
             num_children = len(node.children)
@@ -85,7 +91,8 @@ def verify_binary_trie(path: str) -> bool:
             return False
         
         num_nodes = struct.unpack('I', f.read(4))[0]
-        print(f"Binary trie has {num_nodes} nodes")
+        eos_token_id = struct.unpack('i', f.read(4))[0]
+        print(f"Binary trie has {num_nodes} nodes, eos_token_id={eos_token_id}")
         
         total_children = 0
         for i in range(num_nodes):
