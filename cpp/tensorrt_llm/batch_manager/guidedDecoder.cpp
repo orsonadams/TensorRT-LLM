@@ -52,49 +52,35 @@ public:
         std::ifstream file(path, std::ios::binary);
         TLLM_CHECK_WITH_INFO(file.is_open(), "Failed to open trie file: %s", path.c_str());
 
+        // Header: magic, version, numNodes, numEdges, eosTokenId.
         uint32_t magic;
         file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
         TLLM_CHECK_WITH_INFO(magic == 0x54524945u, "Invalid trie file format: magic=0x%08X", magic); // 'TRIE'
 
-        uint32_t numNodes;
-        file.read(reinterpret_cast<char*>(&numNodes), sizeof(numNodes));
+        uint32_t version;
+        file.read(reinterpret_cast<char*>(&version), sizeof(version));
+        TLLM_CHECK_WITH_INFO(version == 2u, "Unsupported trie format version: %u (expected 2)", version);
 
-        // New in the CSR format: EOS token id follows numNodes in the header.
-        int32_t eosTokenId;
-        file.read(reinterpret_cast<char*>(&eosTokenId), sizeof(eosTokenId));
-        mEosTokenId = eosTokenId;
+        uint32_t numNodes, numEdges;
+        file.read(reinterpret_cast<char*>(&numNodes), sizeof(numNodes));
+        file.read(reinterpret_cast<char*>(&numEdges), sizeof(numEdges));
+        file.read(reinterpret_cast<char*>(&mEosTokenId), sizeof(mEosTokenId));
 
         mNumNodes = static_cast<int32_t>(numNodes);
-        mChildOffsets.assign(static_cast<size_t>(numNodes) + 1, 0);
-        mIsEnd.assign(numNodes, 0);
 
-        uint32_t cursor = 0;
-        for (uint32_t i = 0; i < numNodes; ++i)
-        {
-            mChildOffsets[i] = cursor;
+        // Native CSR arrays stored contiguously; read directly (O(file size), no per-node parse).
+        // The builder writes each node's children token-sorted, so findChild can binary-search.
+        mChildOffsets.resize(static_cast<size_t>(numNodes) + 1);
+        mChildTokens.resize(numEdges);
+        mChildNodes.resize(numEdges);
+        mIsEnd.resize(numNodes);
+        file.read(reinterpret_cast<char*>(mChildOffsets.data()), sizeof(uint32_t) * (static_cast<size_t>(numNodes) + 1));
+        file.read(reinterpret_cast<char*>(mChildTokens.data()), sizeof(int32_t) * static_cast<size_t>(numEdges));
+        file.read(reinterpret_cast<char*>(mChildNodes.data()), sizeof(int32_t) * static_cast<size_t>(numEdges));
+        file.read(reinterpret_cast<char*>(mIsEnd.data()), sizeof(uint8_t) * static_cast<size_t>(numNodes));
+        TLLM_CHECK_WITH_INFO(file.good(), "Truncated or unreadable trie file: %s", path.c_str());
 
-            uint32_t numChildren;
-            file.read(reinterpret_cast<char*>(&numChildren), sizeof(numChildren));
-            uint8_t isEnd;
-            file.read(reinterpret_cast<char*>(&isEnd), sizeof(isEnd));
-            mIsEnd[i] = isEnd;
-
-            uint32_t const startEdge = cursor;
-            for (uint32_t j = 0; j < numChildren; ++j)
-            {
-                uint32_t tokenId, childIdx;
-                file.read(reinterpret_cast<char*>(&tokenId), sizeof(tokenId));
-                file.read(reinterpret_cast<char*>(&childIdx), sizeof(childIdx));
-                TLLM_CHECK_WITH_INFO(
-                    childIdx < numNodes, "Invalid child index at node %u: childIdx=%u >= %u", i, childIdx, numNodes);
-                mChildTokens.push_back(static_cast<int32_t>(tokenId));
-                mChildNodes.push_back(static_cast<int32_t>(childIdx));
-                ++cursor;
-            }
-            sortChildren(startEdge, cursor); // keep each node's children token-sorted for findChild
-        }
-        mChildOffsets[numNodes] = cursor;
-        TLLM_LOG_INFO("GuidedDecoder loaded CSR trie: %u nodes, %u edges, eos=%d from %s", numNodes, cursor,
+        TLLM_LOG_INFO("GuidedDecoder loaded CSR trie: %u nodes, %u edges, eos=%d from %s", numNodes, numEdges,
             mEosTokenId, path.c_str());
     }
 
@@ -154,31 +140,6 @@ public:
     }
 
 private:
-    // Sort the child edges [begin, end) of a single node by token id (paired token/node arrays).
-    void sortChildren(uint32_t begin, uint32_t end)
-    {
-        uint32_t const cnt = end - begin;
-        if (cnt <= 1)
-        {
-            return;
-        }
-        std::vector<uint32_t> order(cnt);
-        for (uint32_t i = 0; i < cnt; ++i)
-        {
-            order[i] = i;
-        }
-        std::sort(order.begin(), order.end(),
-            [&](uint32_t a, uint32_t b) { return mChildTokens[begin + a] < mChildTokens[begin + b]; });
-        std::vector<int32_t> tokens(cnt), nodes(cnt);
-        for (uint32_t i = 0; i < cnt; ++i)
-        {
-            tokens[i] = mChildTokens[begin + order[i]];
-            nodes[i] = mChildNodes[begin + order[i]];
-        }
-        std::copy(tokens.begin(), tokens.end(), mChildTokens.begin() + begin);
-        std::copy(nodes.begin(), nodes.end(), mChildNodes.begin() + begin);
-    }
-
     SizeType32 mVocabSize;
     int32_t mNumNodes{0};
     int32_t mEosTokenId{-1};
