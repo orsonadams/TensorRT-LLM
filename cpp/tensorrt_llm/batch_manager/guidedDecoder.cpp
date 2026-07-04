@@ -150,9 +150,11 @@ private:
 };
 
 GuidedDecoder::GuidedDecoder(executor::GuidedDecodingConfig const& guidedDecodingConfig, SizeType32 maxNumSequences,
-    SizeType32 vocabSizePadded, nvinfer1::DataType logitsDtype, BufferManager const& runtimeBufferManager)
+    SizeType32 maxBeamWidth, SizeType32 vocabSizePadded, nvinfer1::DataType logitsDtype,
+    BufferManager const& runtimeBufferManager)
     : mGuidedDecodingBackend{guidedDecodingConfig.getBackend()}
     , mMaxNumSequences{maxNumSequences}
+    , mMaxBeamWidth{maxBeamWidth}
     , mVocabSizePadded{vocabSizePadded}
     , mBitmaskSize{common::ceilDiv(mVocabSizePadded, 32)}
     , mLogitsDtype{logitsDtype}
@@ -197,16 +199,21 @@ GuidedDecoder::GuidedDecoder(executor::GuidedDecodingConfig const& guidedDecodin
         TLLM_LOG_INFO("Trie loaded successfully, vocab size: %d, bitmask size: %d",
             mVocabSizePadded, mBitmaskSize);
 
-        mTrieCurrentNodes.resize(mMaxNumSequences, -1);
-        
+        // Off-trie beams may only emit EOS (fail closed without producing all -inf logits).
+        mEosOnlyBitmask.assign(mBitmaskSize, 0);
+        if (auto const eos = mTrie->eosTokenId(); eos >= 0 && eos < mVocabSizePadded)
+        {
+            mEosOnlyBitmask[eos / 32] |= (1U << (eos % 32));
+        }
+
         // Pre-populate root bitmask cache
         auto const& rootBitmask = getTrieBitmask(mTrie->getRoot());
-        TLLM_LOG_INFO("Root node has %zu allowed tokens", 
+        TLLM_LOG_INFO("Root node has %zu allowed tokens",
             std::count_if(rootBitmask.begin(), rootBitmask.end(), [](BitmaskT w) { return w != 0; }));
 
         initTrieBuffers(runtimeBufferManager);
 
-        TLLM_LOG_INFO("GuidedDecoder initialized with TRIE backend");
+        TLLM_LOG_INFO("GuidedDecoder initialized with TRIE backend (per-beam, maxBeamWidth=%d)", mMaxBeamWidth);
     }
 }
 
@@ -216,27 +223,23 @@ void GuidedDecoder::initTrieBuffers(BufferManager const& runtimeBufferManager)
     auto constexpr bitmaskDtype = TRTDataType<BitmaskT>::value;
     auto constexpr bitmaskPtrDtype = TRTDataType<BitmaskT*>::value;
 
-    mLogitsBitmask = runtimeBufferManager.gpu(ITensor::makeShape({mMaxNumSequences, mBitmaskSize}), bitmaskDtype);
-    mLogitsBitmaskHost = BufferManager::pinned(ITensor::makeShape({mMaxNumSequences, mBitmaskSize}), bitmaskDtype);
-    mLogitsBitmaskPtrVec = runtimeBufferManager.gpu(ITensor::makeShape({mMaxNumSequences}), bitmaskPtrDtype);
-    mLogitsBitmaskPtrVecHost = BufferManager::pinned(ITensor::makeShape({mMaxNumSequences}), bitmaskPtrDtype);
-    mLogitsPtrVec = runtimeBufferManager.gpu(ITensor::makeShape({mMaxNumSequences}), logitsPtrDtype);
-    mLogitsPtrVecHost = BufferManager::pinned(ITensor::makeShape({mMaxNumSequences}), logitsPtrDtype);
+    auto const numRows = mMaxNumSequences * mMaxBeamWidth;
+    mLogitsBitmask = runtimeBufferManager.gpu(ITensor::makeShape({numRows, mBitmaskSize}), bitmaskDtype);
+    mLogitsBitmaskHost = BufferManager::pinned(ITensor::makeShape({numRows, mBitmaskSize}), bitmaskDtype);
+    mLogitsBitmaskPtrVec = runtimeBufferManager.gpu(ITensor::makeShape({numRows}), bitmaskPtrDtype);
+    mLogitsBitmaskPtrVecHost = BufferManager::pinned(ITensor::makeShape({numRows}), bitmaskPtrDtype);
+    mLogitsPtrVec = runtimeBufferManager.gpu(ITensor::makeShape({numRows}), logitsPtrDtype);
+    mLogitsPtrVecHost = BufferManager::pinned(ITensor::makeShape({numRows}), logitsPtrDtype);
 }
 
 std::vector<GuidedDecoder::BitmaskT> const& GuidedDecoder::getTrieBitmask(int32_t node)
 {
     std::lock_guard<std::mutex> lock(mTrieCacheMutex);
 
-    // Handle invalid node - return empty bitmask (all tokens blocked)
+    // Off-trie: allow only EOS so the beam terminates instead of sampling from all -inf logits.
     if (node < 0)
     {
-        static std::vector<BitmaskT> emptyBitmask;
-        if (emptyBitmask.size() != static_cast<size_t>(mBitmaskSize))
-        {
-            emptyBitmask.assign(mBitmaskSize, 0);
-        }
-        return emptyBitmask;
+        return mEosOnlyBitmask;
     }
 
     auto it = mTrieBitmaskCache.find(node);
@@ -346,8 +349,9 @@ void GuidedDecoder::build(ScheduledRequests const& scheduledRequests)
                     continue;
                 }
 
-                auto const logitsBitmask = ITensor::at(mLogitsBitmask, {seqSlot});
-                auto const logitsBitmaskHost = ITensor::at(mLogitsBitmaskHost, {seqSlot});
+                // xgrammar keeps its per-request design: one state, beam 0's bitmask row.
+                auto const logitsBitmask = ITensor::at(mLogitsBitmask, {seqSlot * mMaxBeamWidth});
+                auto const logitsBitmaskHost = ITensor::at(mLogitsBitmaskHost, {seqSlot * mMaxBeamWidth});
 
                 std::array<int64_t, 1> bitmaskShape{mBitmaskSize};
                 DLTensor logitsBitmaskDlt{logitsBitmaskHost->data(), DLDevice{kDLCPU, 0}, 1, DLDataType{kDLInt, 32, 1},
@@ -359,50 +363,59 @@ void GuidedDecoder::build(ScheduledRequests const& scheduledRequests)
     }
     else if (mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE)
     {
-        // Handle TRIE-based constrained decoding
+        // Per-beam TRIE constraint. For each scheduled request, re-walk every beam's generated
+        // tokens from the trie root (bounded by trie depth) and stage one bitmask row per beam.
+        // At beam width > 1 the caller must have refreshed the request's beam token histories
+        // via gatherTree (see needsGatheredBeamTokens); the raw slot buffers are stale after
+        // beam-parent switches.
         TLLM_LOG_DEBUG("GuidedDecoder::build TRIE - context=%zu, generation=%zu requests",
             scheduledRequests.contextRequests.size(), scheduledRequests.generationRequests.size());
+        auto const eosTokenId = mTrie->eosTokenId();
         for (auto const& requests : {scheduledRequests.contextRequests, scheduledRequests.generationRequests})
         {
             for (auto const& llmReq : requests)
             {
                 // For TRIE backend, all requests use the trie constraint
-                auto const seqSlot = llmReq->mSeqSlot.value();
-
-                if (llmReq->isContextInitState() && llmReq->isFirstContextChunk())
-                {
-                    // Initialize at root of trie
-                    mTrieCurrentNodes[seqSlot] = mTrie->getRoot();
-                }
-                else if (llmReq->isGenerationInProgressState())
-                {
-                    // Advance trie by the last generated token; reset to root if it left the trie.
-                    auto const lastToken = static_cast<int32_t>(llmReq->getLastTokens(0));
-                    int32_t currentNode = mTrieCurrentNodes[seqSlot];
-                    if (currentNode < 0)
-                    {
-                        currentNode = mTrie->getRoot();
-                    }
-                    int32_t const child = mTrie->findChild(currentNode, lastToken);
-                    mTrieCurrentNodes[seqSlot] = (child >= 0) ? child : mTrie->getRoot();
-                }
-                else
+                bool const isContextInit = llmReq->isContextInitState() && llmReq->isFirstContextChunk();
+                if (!isContextInit && !llmReq->isGenerationInProgressState())
                 {
                     continue;
                 }
 
-                int32_t currentNode = mTrieCurrentNodes[seqSlot];
-                if (currentNode < 0)
-                {
-                    currentNode = mTrie->getRoot();
-                }
-                auto const& bitmask = getTrieBitmask(currentNode);
+                auto const seqSlot = llmReq->mSeqSlot.value();
+                auto const reqBeamWidth = llmReq->mSamplingConfig.beamWidth;
+                TLLM_CHECK_WITH_INFO(reqBeamWidth <= mMaxBeamWidth,
+                    "Request beam width %d exceeds GuidedDecoder maxBeamWidth %d", reqBeamWidth, mMaxBeamWidth);
 
-                // Copy bitmask to host buffer, then async copy to device
-                auto const logitsBitmaskHost = ITensor::at(mLogitsBitmaskHost, {seqSlot});
-                std::memcpy(logitsBitmaskHost->data(), bitmask.data(), bitmask.size() * sizeof(BitmaskT));
-                auto const logitsBitmask = ITensor::at(mLogitsBitmask, {seqSlot});
-                mCopyBufferManager.copy(*logitsBitmaskHost, *logitsBitmask);
+                for (SizeType32 beam = 0; beam < reqBeamWidth; ++beam)
+                {
+                    int32_t node = mTrie->getRoot();
+                    if (!isContextInit)
+                    {
+                        auto const& tokens = llmReq->getTokens(beam);
+                        for (size_t pos = llmReq->mPromptLen; pos < tokens.size() && node >= 0; ++pos)
+                        {
+                            auto const token = static_cast<int32_t>(tokens[pos]);
+                            if (token == eosTokenId)
+                            {
+                                node = -1; // finished beam: keep it terminated (EOS-only mask)
+                                break;
+                            }
+                            node = mTrie->findChild(node, token);
+                        }
+                    }
+                    auto const& bitmask = getTrieBitmask(node);
+
+                    auto const row = seqSlot * mMaxBeamWidth + beam;
+                    auto const logitsBitmaskHost = ITensor::at(mLogitsBitmaskHost, {row});
+                    std::memcpy(logitsBitmaskHost->data(), bitmask.data(), bitmask.size() * sizeof(BitmaskT));
+                }
+
+                // Async copy this request's beam rows to device in one contiguous slab.
+                auto const firstRow = seqSlot * mMaxBeamWidth;
+                auto const hostSlab = ITensor::slice(mLogitsBitmaskHost, firstRow, reqBeamWidth);
+                auto const deviceSlab = ITensor::slice(mLogitsBitmask, firstRow, reqBeamWidth);
+                mCopyBufferManager.copy(*hostSlab, *deviceSlab);
             }
         }
     }
@@ -439,15 +452,27 @@ void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, Buff
             if (processRequest)
             {
                 auto const seqSlot = llmReq->mSeqSlot.value();
-
                 auto const& logits = decoderInputBuffers.decoderLogits.at(requestIdx);
-                auto const logitsBitmask = ITensor::at(mLogitsBitmask, {seqSlot});
 
-                *reinterpret_cast<void**>(ITensor::at(mLogitsPtrVecHost, {batchIdx})->data()) = logits->data();
-                *reinterpret_cast<void**>(ITensor::at(mLogitsBitmaskPtrVecHost, {batchIdx})->data())
-                    = logitsBitmask->data();
+                bool const isTrie
+                    = mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE;
+                // The per-request logits tensor holds one vocab row per beam. TRIE masks every
+                // beam's row with its own bitmask; xgrammar keeps its per-request design (beam 0).
+                auto const logitsRows
+                    = static_cast<SizeType32>(ITensor::volume(logits->getShape()) / mVocabSizePadded);
+                auto const numRows = isTrie ? std::min(llmReq->mSamplingConfig.beamWidth, logitsRows) : 1;
+                auto const rowBytes = static_cast<size_t>(mVocabSizePadded)
+                    * (mLogitsDtype == nvinfer1::DataType::kFLOAT ? sizeof(float) : sizeof(half));
 
-                ++batchIdx;
+                for (SizeType32 beam = 0; beam < numRows; ++beam)
+                {
+                    auto const logitsBitmask = ITensor::at(mLogitsBitmask, {seqSlot * mMaxBeamWidth + beam});
+                    *reinterpret_cast<void**>(ITensor::at(mLogitsPtrVecHost, {batchIdx})->data())
+                        = static_cast<char*>(logits->data()) + static_cast<size_t>(beam) * rowBytes;
+                    *reinterpret_cast<void**>(ITensor::at(mLogitsBitmaskPtrVecHost, {batchIdx})->data())
+                        = logitsBitmask->data();
+                    ++batchIdx;
+                }
             }
         }
 

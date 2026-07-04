@@ -46,32 +46,46 @@ public:
     using BitmaskT = uint32_t;
 
     GuidedDecoder(executor::GuidedDecodingConfig const& guidedDecodingConfig, SizeType32 maxNumSequences,
-        SizeType32 vocabSizePadded, nvinfer1::DataType logitsDtype, runtime::BufferManager const& runtimeBufferManager);
+        SizeType32 maxBeamWidth, SizeType32 vocabSizePadded, nvinfer1::DataType logitsDtype,
+        runtime::BufferManager const& runtimeBufferManager);
     void build(ScheduledRequests const& scheduledRequests);
     void execute(DecoderInputBuffers const& decoderInputBuffers, runtime::BufferManager const& runtimeBufferManager);
+
+    /// @brief TRIE constraints are applied per beam; at beam width > 1 the caller must refresh
+    /// each request's beam token histories (gatherTree) before build(), because the raw slot
+    /// buffers go stale when beam search switches hypothesis parents.
+    [[nodiscard]] bool needsGatheredBeamTokens() const
+    {
+        return mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE;
+    }
 
 private:
     executor::GuidedDecodingConfig::GuidedDecodingBackend mGuidedDecodingBackend;
     std::vector<std::shared_ptr<xgrammar::GrammarMatcher>> mXGrammarMatchers;
     std::shared_ptr<xgrammar::GrammarCompiler> mXGrammarCompiler;
 
-    // Trie-based constraint handling (flat CSR trie; nodes are int32 indices, root = 0)
+    // Trie-based constraint handling (flat CSR trie; nodes are int32 indices, root = 0).
+    // No persistent per-request node state: each step re-walks every beam's generated tokens
+    // (bounded by the trie depth) so beam reordering cannot desynchronize the constraint.
     std::shared_ptr<GuidedTrie> mTrie;
-    std::vector<int32_t> mTrieCurrentNodes;  // Current node index for each sequence slot (-1 = unset)
     std::unordered_map<int32_t, std::vector<BitmaskT>> mTrieBitmaskCache;
+    std::vector<BitmaskT> mEosOnlyBitmask; // fallback for off-trie beams: allow only EOS
     std::mutex mTrieCacheMutex;
 
     SizeType32 mMaxNumSequences;
+    SizeType32 mMaxBeamWidth;
     SizeType32 mVocabSizePadded;
     SizeType32 mBitmaskSize; // CeilDiv(vocabSizePadded, 32)
     nvinfer1::DataType mLogitsDtype;
 
-    TensorPtr mLogitsBitmask;           // [mMaxNumRequests, mBitmaskSize]
-    TensorPtr mLogitsBitmaskHost;       // [mMaxNumRequests, mBitmaskSize]
-    TensorPtr mLogitsBitmaskPtrVec;     // [mMaxNumRequests], pointers to the logitsBitmask in a batch
-    TensorPtr mLogitsBitmaskPtrVecHost; // [mMaxNumRequests]
-    TensorPtr mLogitsPtrVec;            // [mMaxNumRequests], pointers to the logits in a batch
-    TensorPtr mLogitsPtrVecHost;        // [mMaxNumRequests]
+    // Bitmask row layout: one row per (seqSlot, beam): row = seqSlot * mMaxBeamWidth + beam.
+    // The xgrammar backend keeps its per-request design and uses beam 0's row.
+    TensorPtr mLogitsBitmask;           // [mMaxNumSequences * mMaxBeamWidth, mBitmaskSize]
+    TensorPtr mLogitsBitmaskHost;       // [mMaxNumSequences * mMaxBeamWidth, mBitmaskSize]
+    TensorPtr mLogitsBitmaskPtrVec;     // [mMaxNumSequences * mMaxBeamWidth]
+    TensorPtr mLogitsBitmaskPtrVecHost; // [mMaxNumSequences * mMaxBeamWidth]
+    TensorPtr mLogitsPtrVec;            // [mMaxNumSequences * mMaxBeamWidth]
+    TensorPtr mLogitsPtrVecHost;        // [mMaxNumSequences * mMaxBeamWidth]
 
     // BufferManager with a dedicated stream for async copy of buffers for guided decoding.
     runtime::BufferManager mCopyBufferManager;
