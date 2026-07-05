@@ -484,8 +484,10 @@ void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, Buff
                 *ITensor::slice(mLogitsPtrVecHost, 0, batchIdx), *ITensor::slice(mLogitsPtrVec, 0, batchIdx));
             runtimeBufferManager.copy(*ITensor::slice(mLogitsBitmaskPtrVecHost, 0, batchIdx),
                 *ITensor::slice(mLogitsBitmaskPtrVec, 0, batchIdx));
-            runtimeBufferManager.getStream().synchronize();
 
+            // No stream sync needed here: the ptr-vec H2D copies above, the bitmask kernel
+            // below, and the downstream decoder all run on the runtime stream, so stream
+            // ordering already guarantees the masks land before the logits are consumed.
             auto logitsBitmaskPtrVec = bufferCast<BitmaskT const*>(*mLogitsBitmaskPtrVec);
             TLLM_LOG_DEBUG("GuidedDecoder::execute logitsDtype=%d (FLOAT=0, HALF=1)", static_cast<int>(mLogitsDtype));
             if (mLogitsDtype == nvinfer1::DataType::kFLOAT)
@@ -493,16 +495,12 @@ void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, Buff
                 auto logitsPtrVec = bufferCast<float*>(*mLogitsPtrVec);
                 tensorrt_llm::kernels::invokeLogitsBitmask<float>(
                     logitsPtrVec, logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
-                stream.synchronize();
-                TLLM_LOG_DEBUG("GuidedDecoder::execute kernel completed (float)");
             }
             else if (mLogitsDtype == nvinfer1::DataType::kHALF)
             {
                 auto logitsPtrVec = bufferCast<half*>(*mLogitsPtrVec);
                 tensorrt_llm::kernels::invokeLogitsBitmask<half>(
                     logitsPtrVec, logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
-                stream.synchronize();
-                TLLM_LOG_DEBUG("GuidedDecoder::execute kernel completed (half)");
             }
             else
             {
