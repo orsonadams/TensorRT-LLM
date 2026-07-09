@@ -414,9 +414,9 @@ std::optional<executor::GuidedDecodingConfig> ModelInstanceState::getGuidedDecod
     // only the trie path (no tokenizer info / encoded vocab), so handle it before the xgrammar path.
     if (guidedDecodingBackendStr == "trie")
     {
-        std::string triePath = model_state_->GetParameter<std::string>("trie_path");
-        TLLM_CHECK_WITH_INFO(!triePath.empty() && triePath != "${trie_path}",
-            "Native TRIE guided decoding requires a valid 'trie_path' parameter.");
+        std::string triePath = model_state_->GetParameter<std::string>("guided_decoding_trie_path");
+        TLLM_CHECK_WITH_INFO(!triePath.empty() && triePath != "${guided_decoding_trie_path}",
+            "Native TRIE guided decoding requires a valid 'guided_decoding_trie_path' parameter.");
         TLLM_CHECK_WITH_INFO(
             std::filesystem::exists(triePath), "Trie binary path at %s does not exist.", triePath.c_str());
         executor::GuidedDecodingConfig trieConfig(executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE);
