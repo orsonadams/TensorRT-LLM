@@ -1137,26 +1137,10 @@ void TrtGptModelInflightBatching::forwardAsync(RequestList const& activeRequests
             executeBatch(currRequests);
             if (mWorldConfig.isLastPipelineParallelRank() && mGuidedDecoder)
             {
-                if (mGuidedDecoder->needsGatheredBeamTokens())
-                {
-                    // Per-beam constraints must see true (parent-gathered) beam histories; the raw
-                    // slot buffers go stale when beam search switches hypothesis parents.
-                    for (auto const& llmReq : currRequests.generationRequests)
-                    {
-                        auto const reqBeamWidth = llmReq->mSamplingConfig.beamWidth;
-                        // Skip until the decoder has produced at least one token: on the first
-                        // generation iteration the decoder state has no sequence lengths yet
-                        // (and there is no history that could be stale).
-                        if (reqBeamWidth > 1 && llmReq->isGenerationInProgressState()
-                            && llmReq->getMaxBeamNumTokens() > llmReq->mPromptLen)
-                        {
-                            postProcessRequest(
-                                *llmReq, std::vector<SizeType32>(reqBeamWidth, 0), /*streamingGather=*/true);
-                        }
-                    }
-                }
-                // XGrammar: build maskcache for context requests and perform maskgen for all requests
-                // These need to be overlapped with the kernel execution of forward step
+                // xgrammar stages per-request bitmasks here, overlapped with the forward step. The
+                // per-beam TRIE path keeps no host state (it advances device-resident node state from
+                // the decoder's own parent/token buffers in execute()), so it needs no per-step
+                // gatherTree of beam histories here.
                 mGuidedDecoder->build(currRequests);
             }
 
@@ -2308,7 +2292,11 @@ runtime::CudaEvent TrtGptModelInflightBatching::decoderStepAsync(ScheduledReques
 
     if (mGuidedDecoder)
     {
-        mGuidedDecoder->execute(decoderInputBuffers, mRuntime->getBufferManager());
+        // Device-resident TRIE advances per-beam state from the decoder's own (ungathered) parent
+        // and token buffers; parentIds only exists for beam search (beam width > 1).
+        auto const* beamParentIds = mOperatingBeamWidth > 1 ? mDecoderState->getParentIds().get() : nullptr;
+        mGuidedDecoder->execute(
+            decoderInputBuffers, mRuntime->getBufferManager(), beamParentIds, mDecoderState->getIds().get());
     }
 
     auto const fusedBufferId = getFusedBufferId();

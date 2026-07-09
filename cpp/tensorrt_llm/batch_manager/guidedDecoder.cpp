@@ -18,8 +18,10 @@
 #include "tensorrt_llm/batch_manager/guidedDecoder.h"
 #include "tensorrt_llm/batch_manager/decoderBuffers.h"
 #include "tensorrt_llm/batch_manager/llmRequest.h"
+#include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/logitsBitmask.h"
+#include "tensorrt_llm/kernels/trieMask.h"
 
 #include <nlohmann/json.hpp>
 #include <xgrammar/xgrammar.h>
@@ -139,6 +141,60 @@ public:
         return mVocabSize;
     }
 
+    // Upload the flat CSR arrays to device once (plain cudaMemcpy). Idempotent. The device copy
+    // backs the device-resident advance+mask kernel; the host copy is kept for the host findChild.
+    void uploadToDevice()
+    {
+        if (mDChildOffsets != nullptr)
+        {
+            return;
+        }
+        auto const nOffsets = static_cast<size_t>(mNumNodes) + 1;
+        auto const nEdges = mChildTokens.size();
+        auto const nNodes = static_cast<size_t>(mNumNodes);
+        TLLM_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&mDChildOffsets), nOffsets * sizeof(uint32_t)));
+        TLLM_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&mDChildTokens), nEdges * sizeof(int32_t)));
+        TLLM_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&mDChildNodes), nEdges * sizeof(int32_t)));
+        TLLM_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&mDIsEnd), nNodes * sizeof(uint8_t)));
+        TLLM_CUDA_CHECK(
+            cudaMemcpy(mDChildOffsets, mChildOffsets.data(), nOffsets * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        TLLM_CUDA_CHECK(
+            cudaMemcpy(mDChildTokens, mChildTokens.data(), nEdges * sizeof(int32_t), cudaMemcpyHostToDevice));
+        TLLM_CUDA_CHECK(cudaMemcpy(mDChildNodes, mChildNodes.data(), nEdges * sizeof(int32_t), cudaMemcpyHostToDevice));
+        TLLM_CUDA_CHECK(cudaMemcpy(mDIsEnd, mIsEnd.data(), nNodes * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        TLLM_LOG_INFO("GuidedDecoder uploaded CSR trie to device: %zu nodes, %zu edges (~%.2f GB)", nNodes, nEdges,
+            (nOffsets * sizeof(uint32_t) + 2 * nEdges * sizeof(int32_t) + nNodes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    uint32_t const* deviceChildOffsets() const
+    {
+        return mDChildOffsets;
+    }
+
+    int32_t const* deviceChildTokens() const
+    {
+        return mDChildTokens;
+    }
+
+    int32_t const* deviceChildNodes() const
+    {
+        return mDChildNodes;
+    }
+
+    uint8_t const* deviceIsEnd() const
+    {
+        return mDIsEnd;
+    }
+
+    ~GuidedTrie()
+    {
+        // Best-effort release; nothing else owns these device allocations.
+        cudaFree(mDChildOffsets);
+        cudaFree(mDChildTokens);
+        cudaFree(mDChildNodes);
+        cudaFree(mDIsEnd);
+    }
+
 private:
     SizeType32 mVocabSize;
     int32_t mNumNodes{0};
@@ -147,6 +203,12 @@ private:
     std::vector<int32_t> mChildTokens;   // size numEdges, token-sorted within each node
     std::vector<int32_t> mChildNodes;    // size numEdges, aligned with mChildTokens
     std::vector<uint8_t> mIsEnd;         // size numNodes
+
+    // Device mirror of the CSR arrays (owned; freed in the destructor).
+    uint32_t* mDChildOffsets{nullptr};
+    int32_t* mDChildTokens{nullptr};
+    int32_t* mDChildNodes{nullptr};
+    uint8_t* mDIsEnd{nullptr};
 };
 
 GuidedDecoder::GuidedDecoder(executor::GuidedDecodingConfig const& guidedDecodingConfig, SizeType32 maxNumSequences,
@@ -211,6 +273,9 @@ GuidedDecoder::GuidedDecoder(executor::GuidedDecodingConfig const& guidedDecodin
         TLLM_LOG_INFO("Root node has %zu allowed tokens",
             std::count_if(rootBitmask.begin(), rootBitmask.end(), [](BitmaskT w) { return w != 0; }));
 
+        // Device-resident path: mirror the CSR trie on the GPU once.
+        mTrie->uploadToDevice();
+
         initTrieBuffers(runtimeBufferManager);
 
         TLLM_LOG_INFO("GuidedDecoder initialized with TRIE backend (per-beam, maxBeamWidth=%d)", mMaxBeamWidth);
@@ -230,6 +295,21 @@ void GuidedDecoder::initTrieBuffers(BufferManager const& runtimeBufferManager)
     mLogitsBitmaskPtrVecHost = BufferManager::pinned(ITensor::makeShape({numRows}), bitmaskPtrDtype);
     mLogitsPtrVec = runtimeBufferManager.gpu(ITensor::makeShape({numRows}), logitsPtrDtype);
     mLogitsPtrVecHost = BufferManager::pinned(ITensor::makeShape({numRows}), logitsPtrDtype);
+
+    // Device-resident TRIE state: persistent node per (seqSlot, beam), double-buffered, plus the
+    // per-row metadata the advance+mask kernel consumes. int32 throughout.
+    auto constexpr i32 = TRTDataType<int32_t>::value;
+    auto const rowShape = ITensor::makeShape({numRows});
+    for (auto& buf : mTrieNodeState)
+    {
+        buf = runtimeBufferManager.gpu(rowShape, i32);
+    }
+    mTrieRowSlot = runtimeBufferManager.gpu(rowShape, i32);
+    mTrieRowSlotHost = BufferManager::pinned(rowShape, i32);
+    mTrieRowBeam = runtimeBufferManager.gpu(rowShape, i32);
+    mTrieRowBeamHost = BufferManager::pinned(rowShape, i32);
+    mTrieRowLastPos = runtimeBufferManager.gpu(rowShape, i32);
+    mTrieRowLastPosHost = BufferManager::pinned(rowShape, i32);
 }
 
 std::vector<GuidedDecoder::BitmaskT> const& GuidedDecoder::getTrieBitmask(int32_t node)
@@ -361,152 +441,174 @@ void GuidedDecoder::build(ScheduledRequests const& scheduledRequests)
             }
         }
     }
-    else if (mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE)
-    {
-        // Per-beam TRIE constraint. For each scheduled request, re-walk every beam's generated
-        // tokens from the trie root (bounded by trie depth) and stage one bitmask row per beam.
-        // At beam width > 1 the caller must have refreshed the request's beam token histories
-        // via gatherTree (see needsGatheredBeamTokens); the raw slot buffers are stale after
-        // beam-parent switches.
-        TLLM_LOG_DEBUG("GuidedDecoder::build TRIE - context=%zu, generation=%zu requests",
-            scheduledRequests.contextRequests.size(), scheduledRequests.generationRequests.size());
-        auto const eosTokenId = mTrie->eosTokenId();
-        for (auto const& requests : {scheduledRequests.contextRequests, scheduledRequests.generationRequests})
-        {
-            for (auto const& llmReq : requests)
-            {
-                // For TRIE backend, all requests use the trie constraint
-                bool const isContextInit = llmReq->isContextInitState() && llmReq->isFirstContextChunk();
-                if (!isContextInit && !llmReq->isGenerationInProgressState())
-                {
-                    continue;
-                }
-
-                auto const seqSlot = llmReq->mSeqSlot.value();
-                auto const reqBeamWidth = llmReq->mSamplingConfig.beamWidth;
-                TLLM_CHECK_WITH_INFO(reqBeamWidth <= mMaxBeamWidth,
-                    "Request beam width %d exceeds GuidedDecoder maxBeamWidth %d", reqBeamWidth, mMaxBeamWidth);
-
-                for (SizeType32 beam = 0; beam < reqBeamWidth; ++beam)
-                {
-                    int32_t node = mTrie->getRoot();
-                    if (!isContextInit)
-                    {
-                        auto const& tokens = llmReq->getTokens(beam);
-                        for (size_t pos = llmReq->mPromptLen; pos < tokens.size() && node >= 0; ++pos)
-                        {
-                            auto const token = static_cast<int32_t>(tokens[pos]);
-                            if (token == eosTokenId)
-                            {
-                                node = -1; // finished beam: keep it terminated (EOS-only mask)
-                                break;
-                            }
-                            node = mTrie->findChild(node, token);
-                        }
-                    }
-                    auto const& bitmask = getTrieBitmask(node);
-
-                    auto const row = seqSlot * mMaxBeamWidth + beam;
-                    auto const logitsBitmaskHost = ITensor::at(mLogitsBitmaskHost, {row});
-                    std::memcpy(logitsBitmaskHost->data(), bitmask.data(), bitmask.size() * sizeof(BitmaskT));
-                }
-
-                // Async copy this request's beam rows to device in one contiguous slab.
-                auto const firstRow = seqSlot * mMaxBeamWidth;
-                auto const hostSlab = ITensor::slice(mLogitsBitmaskHost, firstRow, reqBeamWidth);
-                auto const deviceSlab = ITensor::slice(mLogitsBitmask, firstRow, reqBeamWidth);
-                mCopyBufferManager.copy(*hostSlab, *deviceSlab);
-            }
-        }
-    }
+    // The TRIE backend is fully device-resident: per-beam trie state is advanced and the logits
+    // are masked in one kernel from execute(), reading the decoder's own parent/token buffers.
+    // There is nothing to stage on the host here (no gatherTree, no per-step bitmask H2D).
 }
 
-void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, BufferManager const& runtimeBufferManager)
+void GuidedDecoder::execute(DecoderInputBuffers const& decoderInputBuffers, BufferManager const& runtimeBufferManager,
+    ITensor const* beamParentIds, ITensor const* beamTokenIds)
 {
     auto const& stream = runtimeBufferManager.getStream();
 
+    // Join any build()-side async copies (xgrammar bitmask staging) into the runtime stream.
     CudaEvent event{};
     mCopyBufferManager.getStream().record(event);
     stream.wait(event);
 
-    bool shouldApplyMask = (mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kXGRAMMAR
-                               || mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE)
-        && !decoderInputBuffers.decoderRequests.empty();
-
-    if (shouldApplyMask)
+    bool const isTrie = mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE;
+    bool const isXgrammar = mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kXGRAMMAR;
+    if ((!isTrie && !isXgrammar) || decoderInputBuffers.decoderRequests.empty())
     {
-        SizeType32 batchIdx{0};
-        for (size_t requestIdx = 0; requestIdx < decoderInputBuffers.decoderRequests.size(); ++requestIdx)
+        return;
+    }
+
+    auto const rowBytes = static_cast<size_t>(mVocabSizePadded)
+        * (mLogitsDtype == nvinfer1::DataType::kFLOAT ? sizeof(float) : sizeof(half));
+
+    // Collect one entry per (request, beam) row to mask: the logits row pointer plus, for TRIE,
+    // the (slot, beam, latest-token-position) the advance+mask kernel needs. TRIE constrains every
+    // request; xgrammar only those with guided params, and keeps its per-request design (beam 0).
+    auto* rowSlotHost = isTrie ? bufferCast<int32_t>(*mTrieRowSlotHost) : nullptr;
+    auto* rowBeamHost = isTrie ? bufferCast<int32_t>(*mTrieRowBeamHost) : nullptr;
+    auto* rowLastPosHost = isTrie ? bufferCast<int32_t>(*mTrieRowLastPosHost) : nullptr;
+    // Base pointers into the pinned pointer-vectors, indexed directly per row. Avoids a per-beam
+    // ITensor::at() (which allocates a view) in the hot loop -- that cost scales with beam width.
+    auto** logitsPtrHost = reinterpret_cast<void**>(mLogitsPtrVecHost->data());
+    auto** bitmaskPtrHost = isXgrammar ? reinterpret_cast<void**>(mLogitsBitmaskPtrVecHost->data()) : nullptr;
+
+    SizeType32 batchIdx{0};
+    for (size_t requestIdx = 0; requestIdx < decoderInputBuffers.decoderRequests.size(); ++requestIdx)
+    {
+        auto const& llmReq = decoderInputBuffers.decoderRequests.at(requestIdx);
+
+        bool processRequest = isTrie || llmReq->getGuidedDecodingParams().has_value();
+        if (!processRequest)
         {
-            auto const& llmReq = decoderInputBuffers.decoderRequests.at(requestIdx);
-
-            // For TRIE backend, process all requests; for XGRAMMAR, only those with guided params
-            bool processRequest = (mGuidedDecodingBackend
-                == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE);
-            if (!processRequest)
-            {
-                auto const& guidedDecodingParams = llmReq->getGuidedDecodingParams();
-                processRequest = guidedDecodingParams.has_value();
-            }
-
-            if (processRequest)
-            {
-                auto const seqSlot = llmReq->mSeqSlot.value();
-                auto const& logits = decoderInputBuffers.decoderLogits.at(requestIdx);
-
-                bool const isTrie
-                    = mGuidedDecodingBackend == executor::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE;
-                // The per-request logits tensor holds one vocab row per beam. TRIE masks every
-                // beam's row with its own bitmask; xgrammar keeps its per-request design (beam 0).
-                auto const logitsRows
-                    = static_cast<SizeType32>(ITensor::volume(logits->getShape()) / mVocabSizePadded);
-                auto const numRows = isTrie ? std::min(llmReq->mSamplingConfig.beamWidth, logitsRows) : 1;
-                auto const rowBytes = static_cast<size_t>(mVocabSizePadded)
-                    * (mLogitsDtype == nvinfer1::DataType::kFLOAT ? sizeof(float) : sizeof(half));
-
-                for (SizeType32 beam = 0; beam < numRows; ++beam)
-                {
-                    auto const logitsBitmask = ITensor::at(mLogitsBitmask, {seqSlot * mMaxBeamWidth + beam});
-                    *reinterpret_cast<void**>(ITensor::at(mLogitsPtrVecHost, {batchIdx})->data())
-                        = static_cast<char*>(logits->data()) + static_cast<size_t>(beam) * rowBytes;
-                    *reinterpret_cast<void**>(ITensor::at(mLogitsBitmaskPtrVecHost, {batchIdx})->data())
-                        = logitsBitmask->data();
-                    ++batchIdx;
-                }
-            }
+            continue;
         }
 
-            if (batchIdx > 0)
-        {
-            TLLM_LOG_DEBUG("GuidedDecoder::execute applying TRIE mask to %d batches, vocabSize=%d, bitmaskSize=%d",
-                batchIdx, mVocabSizePadded, mBitmaskSize);
-            runtimeBufferManager.copy(
-                *ITensor::slice(mLogitsPtrVecHost, 0, batchIdx), *ITensor::slice(mLogitsPtrVec, 0, batchIdx));
-            runtimeBufferManager.copy(*ITensor::slice(mLogitsBitmaskPtrVecHost, 0, batchIdx),
-                *ITensor::slice(mLogitsBitmaskPtrVec, 0, batchIdx));
+        auto const seqSlot = llmReq->mSeqSlot.value();
+        auto const& logits = decoderInputBuffers.decoderLogits.at(requestIdx);
+        auto const logitsRows = static_cast<SizeType32>(ITensor::volume(logits->getShape()) / mVocabSizePadded);
+        auto const numRows = isTrie ? std::min(llmReq->mSamplingConfig.beamWidth, logitsRows) : 1;
 
-            // No stream sync needed here: the ptr-vec H2D copies above, the bitmask kernel
-            // below, and the downstream decoder all run on the runtime stream, so stream
-            // ordering already guarantees the masks land before the logits are consumed.
-            auto logitsBitmaskPtrVec = bufferCast<BitmaskT const*>(*mLogitsBitmaskPtrVec);
-            TLLM_LOG_DEBUG("GuidedDecoder::execute logitsDtype=%d (FLOAT=0, HALF=1)", static_cast<int>(mLogitsDtype));
-            if (mLogitsDtype == nvinfer1::DataType::kFLOAT)
+        // Position of this request's latest committed token in the decoder id/parent buffers, or
+        // -1 for the first generation step (node := root, no advance). All beams share the length.
+        int32_t lastPos = -1;
+        if (isTrie)
+        {
+            auto const committedLen = static_cast<int32_t>(llmReq->getMaxBeamNumTokens());
+            auto const generated = committedLen - static_cast<int32_t>(llmReq->mPromptLen);
+            lastPos = generated > 0 ? committedLen - 1 : -1;
+        }
+
+        auto* logitsBase = static_cast<char*>(logits->data());
+        for (SizeType32 beam = 0; beam < numRows; ++beam)
+        {
+            logitsPtrHost[batchIdx] = logitsBase + static_cast<size_t>(beam) * rowBytes;
+            if (isTrie)
             {
-                auto logitsPtrVec = bufferCast<float*>(*mLogitsPtrVec);
-                tensorrt_llm::kernels::invokeLogitsBitmask<float>(
-                    logitsPtrVec, logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
-            }
-            else if (mLogitsDtype == nvinfer1::DataType::kHALF)
-            {
-                auto logitsPtrVec = bufferCast<half*>(*mLogitsPtrVec);
-                tensorrt_llm::kernels::invokeLogitsBitmask<half>(
-                    logitsPtrVec, logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
+                rowSlotHost[batchIdx] = seqSlot;
+                rowBeamHost[batchIdx] = beam;
+                rowLastPosHost[batchIdx] = lastPos;
             }
             else
             {
-                TLLM_THROW("Unsupported logits data type.");
+                bitmaskPtrHost[batchIdx] = ITensor::at(mLogitsBitmask, {seqSlot * mMaxBeamWidth + beam})->data();
             }
+            ++batchIdx;
         }
+    }
+
+    if (batchIdx == 0)
+    {
+        return;
+    }
+
+    // Logits row pointers (shared by both backends). No stream sync needed: these copies, the
+    // mask kernel below, and the downstream decoder all run on the runtime stream, so stream
+    // ordering already guarantees the masks land before the logits are consumed.
+    runtimeBufferManager.copy(
+        *ITensor::slice(mLogitsPtrVecHost, 0, batchIdx), *ITensor::slice(mLogitsPtrVec, 0, batchIdx));
+
+    if (isTrie)
+    {
+        // Advance per-beam trie state through the decoder's parent pointers and mask, in one kernel.
+        TLLM_CHECK_WITH_INFO(beamTokenIds != nullptr, "TRIE guided decoding requires decoder token ids");
+        auto const idsShape = beamTokenIds->getShape(); // [maxNumSequences, maxBeamWidth, maxSeqLen]
+        auto const beamStride = static_cast<int32_t>(idsShape.d[1]);
+        auto const seqStride = static_cast<int32_t>(idsShape.d[2]);
+        TLLM_CHECK_WITH_INFO(beamStride == mMaxBeamWidth,
+            "Decoder beam stride %d does not match GuidedDecoder maxBeamWidth %d", beamStride, mMaxBeamWidth);
+
+        runtimeBufferManager.copy(
+            *ITensor::slice(mTrieRowSlotHost, 0, batchIdx), *ITensor::slice(mTrieRowSlot, 0, batchIdx));
+        runtimeBufferManager.copy(
+            *ITensor::slice(mTrieRowBeamHost, 0, batchIdx), *ITensor::slice(mTrieRowBeam, 0, batchIdx));
+        runtimeBufferManager.copy(
+            *ITensor::slice(mTrieRowLastPosHost, 0, batchIdx), *ITensor::slice(mTrieRowLastPos, 0, batchIdx));
+
+        auto const& prevState = mTrieNodeState[mTrieNodeStatePrevIdx];
+        auto const& curState = mTrieNodeState[1 - mTrieNodeStatePrevIdx];
+
+        tensorrt_llm::kernels::TrieMaskParams params{};
+        params.rowSlot = bufferCast<int32_t>(*mTrieRowSlot);
+        params.rowBeam = bufferCast<int32_t>(*mTrieRowBeam);
+        params.rowLastPos = bufferCast<int32_t>(*mTrieRowLastPos);
+        params.parentIds = beamParentIds != nullptr ? bufferCast<int32_t>(*beamParentIds) : nullptr;
+        params.ids = bufferCast<int32_t>(*beamTokenIds);
+        params.nodeStatePrev = bufferCast<int32_t>(*prevState);
+        params.nodeStateCur = bufferCast<int32_t>(*curState);
+        params.childOffsets = mTrie->deviceChildOffsets();
+        params.childTokens = mTrie->deviceChildTokens();
+        params.childNodes = mTrie->deviceChildNodes();
+        params.isEnd = mTrie->deviceIsEnd();
+        params.eosTokenId = mTrie->eosTokenId();
+        params.root = mTrie->getRoot();
+        params.numRows = batchIdx;
+        params.beamStride = beamStride;
+        params.seqStride = seqStride;
+        params.vocabSizePadded = mVocabSizePadded;
+        params.bitmaskSize = mBitmaskSize;
+
+        if (mLogitsDtype == nvinfer1::DataType::kFLOAT)
+        {
+            tensorrt_llm::kernels::invokeTrieAdvanceAndMask<float>(
+                bufferCast<float*>(*mLogitsPtrVec), params, stream.get());
+        }
+        else if (mLogitsDtype == nvinfer1::DataType::kHALF)
+        {
+            tensorrt_llm::kernels::invokeTrieAdvanceAndMask<half>(
+                bufferCast<half*>(*mLogitsPtrVec), params, stream.get());
+        }
+        else
+        {
+            TLLM_THROW("Unsupported logits data type.");
+        }
+
+        // Ping-pong: this step's cur becomes next step's prev.
+        mTrieNodeStatePrevIdx = 1 - mTrieNodeStatePrevIdx;
+        return;
+    }
+
+    // xgrammar: apply the host-staged bitmasks (unchanged behavior).
+    runtimeBufferManager.copy(
+        *ITensor::slice(mLogitsBitmaskPtrVecHost, 0, batchIdx), *ITensor::slice(mLogitsBitmaskPtrVec, 0, batchIdx));
+    auto logitsBitmaskPtrVec = bufferCast<BitmaskT const*>(*mLogitsBitmaskPtrVec);
+    if (mLogitsDtype == nvinfer1::DataType::kFLOAT)
+    {
+        tensorrt_llm::kernels::invokeLogitsBitmask<float>(
+            bufferCast<float*>(*mLogitsPtrVec), logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
+    }
+    else if (mLogitsDtype == nvinfer1::DataType::kHALF)
+    {
+        tensorrt_llm::kernels::invokeLogitsBitmask<half>(
+            bufferCast<half*>(*mLogitsPtrVec), logitsBitmaskPtrVec, batchIdx, mVocabSizePadded, stream.get());
+    }
+    else
+    {
+        TLLM_THROW("Unsupported logits data type.");
     }
 }
 

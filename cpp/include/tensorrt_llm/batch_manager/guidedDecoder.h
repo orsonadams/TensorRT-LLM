@@ -49,7 +49,12 @@ public:
         SizeType32 maxBeamWidth, SizeType32 vocabSizePadded, nvinfer1::DataType logitsDtype,
         runtime::BufferManager const& runtimeBufferManager);
     void build(ScheduledRequests const& scheduledRequests);
-    void execute(DecoderInputBuffers const& decoderInputBuffers, runtime::BufferManager const& runtimeBufferManager);
+    /// @param beamParentIds decoder parentIds [maxNumSequences, maxBeamWidth, maxSeqLen] (device),
+    ///        or nullptr at beam width 1 / when beam search is inactive.
+    /// @param beamTokenIds decoder (ungathered) ids [maxNumSequences, maxBeamWidth, maxSeqLen] (device).
+    /// Both are only consumed by the device-resident TRIE path.
+    void execute(DecoderInputBuffers const& decoderInputBuffers, runtime::BufferManager const& runtimeBufferManager,
+        runtime::ITensor const* beamParentIds = nullptr, runtime::ITensor const* beamTokenIds = nullptr);
 
     /// @brief TRIE constraints are applied per beam; at beam width > 1 the caller must refresh
     /// each request's beam token histories (gatherTree) before build(), because the raw slot
@@ -65,8 +70,10 @@ private:
     std::shared_ptr<xgrammar::GrammarCompiler> mXGrammarCompiler;
 
     // Trie-based constraint handling (flat CSR trie; nodes are int32 indices, root = 0).
-    // No persistent per-request node state: each step re-walks every beam's generated tokens
-    // (bounded by the trie depth) so beam reordering cannot desynchronize the constraint.
+    // The device-resident path maintains a persistent trie node per (seqSlot, beam) and advances
+    // it each step through the decoder's parent pointers, so beam reordering cannot desynchronize
+    // the constraint (see mTrieNodeState). The host bitmask cache below is legacy (kXGRAMMAR-style
+    // staging) retained only during Tier-3 bring-up.
     std::shared_ptr<GuidedTrie> mTrie;
     std::unordered_map<int32_t, std::vector<BitmaskT>> mTrieBitmaskCache;
     std::vector<BitmaskT> mEosOnlyBitmask; // fallback for off-trie beams: allow only EOS
@@ -86,6 +93,16 @@ private:
     TensorPtr mLogitsBitmaskPtrVecHost; // [mMaxNumSequences * mMaxBeamWidth]
     TensorPtr mLogitsPtrVec;            // [mMaxNumSequences * mMaxBeamWidth]
     TensorPtr mLogitsPtrVecHost;        // [mMaxNumSequences * mMaxBeamWidth]
+
+    // Device-resident per-beam TRIE state (Tier 3): persistent trie node per (seqSlot, beam),
+    // double-buffered so a step can read each beam's node from its (old) parent while writing the
+    // new node. -1 = off-trie / EOS-committed (EOS-only mask). Row = seqSlot * mMaxBeamWidth + beam.
+    TensorPtr mTrieNodeState[2];  // each [mMaxNumSequences * mMaxBeamWidth], int32
+    int mTrieNodeStatePrevIdx{0}; // which of the two buffers is "prev" for the current step
+    // Per active (seqSlot, beam) row inputs to the advance+mask kernel (device + pinned host).
+    TensorPtr mTrieRowSlot, mTrieRowSlotHost;       // [mMaxNumSequences * mMaxBeamWidth], int32
+    TensorPtr mTrieRowBeam, mTrieRowBeamHost;       // [mMaxNumSequences * mMaxBeamWidth], int32
+    TensorPtr mTrieRowLastPos, mTrieRowLastPosHost; // [mMaxNumSequences * mMaxBeamWidth], int32
 
     // BufferManager with a dedicated stream for async copy of buffers for guided decoding.
     runtime::BufferManager mCopyBufferManager;
