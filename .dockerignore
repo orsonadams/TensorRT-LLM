@@ -12,3 +12,8 @@ examples/**/*.onnx
 examples/**/*.safetensors
 examples/**/c-model
 examples/models/core/gpt/gpt*
+
+cpp/build
+.git
+*.whl
+trie_decoding

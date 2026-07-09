@@ -347,7 +347,11 @@ private:
     /// @brief It gathers the logits if they need to be returned, calls getDecoderSlotHostOutputs,
     /// and overwrites the llmRequest tokens buffer.
     /// Called either on request finishing, or at every step when doing beam search and streaming.
-    void postProcessRequest(LlmRequest& llmReq, std::vector<SizeType32> const& numDroppedTokens);
+    /// @param streamingGather When true, gather beam token histories with the non-destructive
+    /// per-step (streaming-style) finalize even for non-streaming requests. Used to refresh
+    /// per-beam histories for beam-aware guided decoding before each decode step.
+    void postProcessRequest(
+        LlmRequest& llmReq, std::vector<SizeType32> const& numDroppedTokens, bool streamingGather = false);
     /// @brief Reorders generation logits to match finalized beam paths after gatherTree.
     /// During beam search, logits are stored by beam slot. After finalization, output_ids are
     /// reordered by parentIds, but logits are not. This method traces parentIds on the host

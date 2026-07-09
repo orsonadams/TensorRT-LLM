@@ -247,7 +247,7 @@ TrtGptModelInflightBatching::TrtGptModelInflightBatching(std::shared_ptr<nvinfer
     if (mWorldConfig.isLastPipelineParallelRank() && executorConfig.getGuidedDecodingConfig())
     {
         mGuidedDecoder = std::make_unique<GuidedDecoder>(executorConfig.getGuidedDecodingConfig().value(),
-            getMaxNumSequences(), mModelConfig.getVocabSizePadded(mWorldConfig.getSize()),
+            getMaxNumSequences(), getMaxBeamWidth(), mModelConfig.getVocabSizePadded(mWorldConfig.getSize()),
             mModelConfig.getLogitsDtype(), mRuntime->getBufferManager());
     }
 
@@ -1137,6 +1137,24 @@ void TrtGptModelInflightBatching::forwardAsync(RequestList const& activeRequests
             executeBatch(currRequests);
             if (mWorldConfig.isLastPipelineParallelRank() && mGuidedDecoder)
             {
+                if (mGuidedDecoder->needsGatheredBeamTokens())
+                {
+                    // Per-beam constraints must see true (parent-gathered) beam histories; the raw
+                    // slot buffers go stale when beam search switches hypothesis parents.
+                    for (auto const& llmReq : currRequests.generationRequests)
+                    {
+                        auto const reqBeamWidth = llmReq->mSamplingConfig.beamWidth;
+                        // Skip until the decoder has produced at least one token: on the first
+                        // generation iteration the decoder state has no sequence lengths yet
+                        // (and there is no history that could be stale).
+                        if (reqBeamWidth > 1 && llmReq->isGenerationInProgressState()
+                            && llmReq->getMaxBeamNumTokens() > llmReq->mPromptLen)
+                        {
+                            postProcessRequest(
+                                *llmReq, std::vector<SizeType32>(reqBeamWidth, 0), /*streamingGather=*/true);
+                        }
+                    }
+                }
                 // XGrammar: build maskcache for context requests and perform maskgen for all requests
                 // These need to be overlapped with the kernel execution of forward step
                 mGuidedDecoder->build(currRequests);
@@ -1938,7 +1956,7 @@ void TrtGptModelInflightBatching::setupDecoderStep(
 }
 
 void TrtGptModelInflightBatching::postProcessRequest(
-    LlmRequest& llmReq, std::vector<SizeType32> const& numDroppedTokens)
+    LlmRequest& llmReq, std::vector<SizeType32> const& numDroppedTokens, bool streamingGather)
 {
     TLLM_LOG_TRACE("%s start", __PRETTY_FUNCTION__);
     auto const seqSlot = llmReq.mSeqSlot.value();
@@ -1965,7 +1983,8 @@ void TrtGptModelInflightBatching::postProcessRequest(
     }
 
     // Update mDecoderBuffers->slotOutputIdsHost and synchronize
-    getDecoderSlotHostOutputs(seqSlot, llmReq.returnLogProbs(), llmReq.mSamplingConfig, llmReq.isStreaming());
+    getDecoderSlotHostOutputs(
+        seqSlot, llmReq.returnLogProbs(), llmReq.mSamplingConfig, llmReq.isStreaming() || streamingGather);
 
     auto const* outputIdsHostData = bufferCast<TokenIdType>(*mSlotDecoderBuffers[seqSlot]->outputIdsHost);
     auto const* sequenceLengthsHostData = bufferCast<SizeType32>(*mSlotDecoderBuffers[seqSlot]->sequenceLengthsHost);

@@ -400,28 +400,30 @@ void initConfigBindings(nb::module_& m)
 
     nb::enum_<tle::GuidedDecodingConfig::GuidedDecodingBackend>(pyGuidedDecodingConfig, "GuidedDecodingBackend")
         .value("XGRAMMAR", tle::GuidedDecodingConfig::GuidedDecodingBackend::kXGRAMMAR)
-        .value("LLGUIDANCE", tle::GuidedDecodingConfig::GuidedDecodingBackend::kLLGUIDANCE);
+        .value("LLGUIDANCE", tle::GuidedDecodingConfig::GuidedDecodingBackend::kLLGUIDANCE)
+        .value("TRIE", tle::GuidedDecodingConfig::GuidedDecodingBackend::kTRIE);
 
     auto guidedDecodingConfigGetstate = [](tle::GuidedDecodingConfig const& self) {
         return nb::make_tuple(
-            self.getBackend(), self.getEncodedVocab(), self.getTokenizerStr(), self.getStopTokenIds());
+            self.getBackend(), self.getEncodedVocab(), self.getTokenizerStr(), self.getStopTokenIds(), self.getTriePath());
     };
     auto guidedDecodingConfigSetstate = [](tle::GuidedDecodingConfig& self, nb::tuple state)
     {
-        if (state.size() != 4)
+        if (state.size() != 5)
         {
             throw std::runtime_error("Invalid GuidedDecodingConfig state!");
         }
         new (&self) tle::GuidedDecodingConfig(nb::cast<tle::GuidedDecodingConfig::GuidedDecodingBackend>(state[0]),
             nb::cast<std::optional<std::vector<std::string>>>(state[1]), nb::cast<std::optional<std::string>>(state[2]),
-            nb::cast<std::optional<std::vector<tle::TokenIdType>>>(state[3]));
+            nb::cast<std::optional<std::vector<tle::TokenIdType>>>(state[3]),
+            nb::cast<std::optional<std::string>>(state[4]));
     };
 
     pyGuidedDecodingConfig
         .def(nb::init<tle::GuidedDecodingConfig::GuidedDecodingBackend, std::optional<std::vector<std::string>>,
-                 std::optional<std::string>, std::optional<std::vector<tle::TokenIdType>>>(),
+                 std::optional<std::string>, std::optional<std::vector<tle::TokenIdType>>, std::optional<std::string>>(),
             nb::arg("backend"), nb::arg("encoded_vocab") = nb::none(), nb::arg("tokenizer_str") = nb::none(),
-            nb::arg("stop_token_ids") = nb::none())
+            nb::arg("stop_token_ids") = nb::none(), nb::arg("trie_path") = nb::none())
         .def_prop_rw("backend", &tle::GuidedDecodingConfig::getBackend, &tle::GuidedDecodingConfig::setBackend)
         .def_prop_rw(
             "encoded_vocab", &tle::GuidedDecodingConfig::getEncodedVocab, &tle::GuidedDecodingConfig::setEncodedVocab)
@@ -429,6 +431,8 @@ void initConfigBindings(nb::module_& m)
             "tokenizer_str", &tle::GuidedDecodingConfig::getTokenizerStr, &tle::GuidedDecodingConfig::setTokenizerStr)
         .def_prop_rw(
             "stop_token_ids", &tle::GuidedDecodingConfig::getStopTokenIds, &tle::GuidedDecodingConfig::setStopTokenIds)
+        .def_prop_rw(
+            "trie_path", &tle::GuidedDecodingConfig::getTriePath, &tle::GuidedDecodingConfig::setTriePath)
         .def("__getstate__", guidedDecodingConfigGetstate)
         .def("__setstate__", guidedDecodingConfigSetstate);
 
